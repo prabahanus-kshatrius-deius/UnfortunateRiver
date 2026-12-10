@@ -1,4 +1,4 @@
-module https://www.google.com/search?q=github.com/unfortunateriver/InternetZero
+module https://github.com/prabahanus-kshatrius-deius/UnfortunateRiver/blob/main/main.go
 go 1.23
 require (
 github.com/gabstv/httpdigest v0.0.0-20220417113814-348cbe7a6cdd
