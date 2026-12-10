@@ -2065,4 +2065,621 @@ func (c *PredictionClient) postMarket() {
 }
 
 func (c *PredictionClient) browseMarkets() {
-	entries := c.dht.GetVa
+	entries := c.dht.GetValuesWithPrefix("market:")
+	if len(entries) == 0 {
+		fmt.Println("No markets found in DHT.")
+		return
+	}
+	for _, val := range entries {
+		var m Market
+		if err := json.Unmarshal(val, &m); err != nil {
+			continue
+		}
+		fmt.Printf("[%s] %s | Maker: %s (%.4f vs %.4f XMR) | Block: %d | Status: %s\n",
+			m.ID, m.Question, m.MakerSide,
+			float64(m.BettorWagerPiconero)/1e12, float64(m.MakerCounterPiconero)/1e12,
+			m.ResolutionBlockHeight, m.Status)
+	}
+}
+
+// Phase 1: Creates isolated per-vault wallets, requests fresh Oracle Key C, and runs Round-2 FinalizeMultisig.
+func (c *PredictionClient) joinMarketAndCreateVault() {
+	if c.monero == nil {
+		fmt.Println("Monero wallet RPC is required.")
+		return
+	}
+	marketID := c.readLine("Market ID to join: ")
+	raw, ok := c.dht.GetValue("market:" + marketID)
+	if !ok {
+		fmt.Println("Market not found.")
+		return
+	}
+	var market Market
+	if err := json.Unmarshal(raw, &market); err != nil {
+		fmt.Println("Corrupt market data.")
+		return
+	}
+
+	vaultID := sha256Hash([]byte(market.ID + c.identity.PublicKeyHex + time.Now().UTC().String()))[:16]
+	walletName := "vault_" + vaultID
+
+	bettorInfo, err := c.monero.PrepareMultisig(walletName)
+	if err != nil {
+		fmt.Printf("Failed to prepare Bettor multisig info: %v\n", err)
+		return
+	}
+
+	makerInfo := c.readLine("Enter Maker's MultisigInfo for this vault (or leave blank if local test): ")
+	initPayload, _ := json.Marshal(map[string]string{
+		"vault_id":             vaultID,
+		"maker_multisig_info":  makerInfo,
+		"bettor_multisig_info": bettorInfo,
+	})
+	resp, err := c.dht.SendDirect(market.OraclePoolI2P, DHTMessage{
+		Type:    "VAULT_INIT",
+		Payload: initPayload,
+	})
+	if err != nil || resp.Error != "" {
+		fmt.Printf("Oracle Pool VAULT_INIT failed: %v %s\n", err, resp.Error)
+		return
+	}
+
+	var initResp struct {
+		OracleMultisigInfo string `json:"oracle_multisig_info"`
+		Round2OracleInfo   string `json:"round2_oracle_info"`
+		VaultAddress       string `json:"vault_address"`
+	}
+	_ = json.Unmarshal(resp.Payload, &initResp)
+
+	vaultAddr, round2Bettor, err := c.monero.Make2of3Multisig(walletName, makerInfo, initResp.OracleMultisigInfo)
+	if err != nil {
+		fmt.Printf("Make2of3Multisig failed: %v\n", err)
+		return
+	}
+
+	if round2Bettor != "" && initResp.Round2OracleInfo != "" {
+		finalAddr, err := c.monero.FinalizeMultisig(walletName, []string{initResp.Round2OracleInfo})
+		if err == nil && finalAddr != "" {
+			vaultAddr = finalAddr
+		}
+		finPayload, _ := json.Marshal(map[string]interface{}{
+			"vault_id":    vaultID,
+			"round2_info": []string{round2Bettor},
+		})
+		_, _ = c.dht.SendDirect(market.OraclePoolI2P, DHTMessage{
+			Type:    "MULTISIG_FINALIZE",
+			Payload: finPayload,
+		})
+	}
+
+	bettorSide := "No"
+	if market.MakerSide == "No" {
+		bettorSide = "Yes"
+	}
+
+	vault := MultisigVault{
+		VaultID:              vaultID,
+		MarketID:             market.ID,
+		WalletName:           walletName,
+		BettorPubKey:         c.identity.PublicKeyHex,
+		BettorI2P:            c.identity.I2PAddr,
+		BettorPayoutAddr:     c.identity.PayoutAddress,
+		BettorSide:           bettorSide,
+		BettorMultisigInfo:   bettorInfo,
+		MakerMultisigInfo:    makerInfo,
+		OracleMultisigInfo:   initResp.OracleMultisigInfo,
+		Round2BettorInfo:     round2Bettor,
+		Round2OracleInfo:     initResp.Round2OracleInfo,
+		SharedVaultAddress:   vaultAddr,
+		BettorWagerPiconero:  market.BettorWagerPiconero,
+		MakerCounterPiconero: market.MakerCounterPiconero,
+		FundingDeadline:      time.Now().UTC().Add(time.Duration(FundingTimeoutHours) * time.Hour),
+		Status:               "funding",
+		CreatedAt:            time.Now().UTC(),
+	}
+
+	vData, _ := json.Marshal(vault)
+	c.dht.StoreValue("vault:"+vault.VaultID, vData)
+	c.identity.Vaults = append(c.identity.Vaults, vault)
+	_ = SaveIdentity(c.dataDir, c.identity, c.helper)
+
+	fmt.Printf("Isolated 2-of-3 Vault [%s] created! Address: %s\n", vault.VaultID, vault.SharedVaultAddress)
+}
+
+// Phase 2: Verifies per-party deposits using CheckTxKey so attribution is unambiguous.
+func (c *PredictionClient) verifyFundingWithTxKey() {
+	if c.monero == nil {
+		fmt.Println("Monero wallet RPC is not connected.")
+		return
+	}
+	vaultID := c.readLine("Vault ID: ")
+	vault, idx := c.findLocalVault(vaultID)
+	if vault == nil {
+		fmt.Println("Vault not found locally.")
+		return
+	}
+
+	role := c.readLine("Verify role (bettor/maker): ")
+	txid := c.readLine("Deposit TxID: ")
+	txKey := c.readLine("Deposit TxKey: ")
+
+	expected := vault.BettorWagerPiconero
+	if role == "maker" {
+		expected = vault.MakerCounterPiconero
+	}
+
+	ok, received, err := c.monero.VerifyPartyDeposit(txid, txKey, vault.SharedVaultAddress, expected)
+	if err != nil {
+		fmt.Printf("CheckTxKey error: %v\n", err)
+		return
+	}
+	fmt.Printf("Verified %s deposit: %.4f XMR (Confirmed & Sufficient: %v)\n", role, float64(received)/1e12, ok)
+
+	if ok {
+		if role == "bettor" {
+			vault.BettorFunded = true
+			vault.BettorTxID = txid
+			vault.BettorTxKey = txKey
+		} else {
+			vault.MakerFunded = true
+			vault.MakerTxID = txid
+			vault.MakerTxKey = txKey
+		}
+		if vault.BettorFunded && vault.MakerFunded {
+			vault.Status = "locked"
+		}
+		c.identity.Vaults[idx] = *vault
+		vData, _ := json.Marshal(vault)
+		c.dht.StoreValue("vault:"+vault.VaultID, vData)
+		_ = SaveIdentity(c.dataDir, c.identity, c.helper)
+	}
+}
+
+func (c *PredictionClient) voteAndResolve() {
+	marketID := c.readLine("Market ID: ")
+	outcome := c.readLine("Outcome (Yes/No): ")
+	if outcome != "Yes" && outcome != "No" {
+		fmt.Println("Outcome must be 'Yes' or 'No'.")
+		return
+	}
+
+	vote := OracleVote{
+		MarketID:  marketID,
+		OraclePub: c.identity.PublicKeyHex,
+		OracleI2P: c.identity.I2PAddr,
+		Outcome:   outcome,
+		VotedAt:   time.Now().UTC(),
+	}
+	sig, err := signData(c.identity.PrivateKeyHex, vote.CanonicalBytes())
+	if err != nil {
+		fmt.Printf("Failed to sign vote: %v\n", err)
+		return
+	}
+	vote.Signature = sig
+
+	vData, _ := json.Marshal(vote)
+	c.dht.StoreValue("vote:"+marketID+":"+c.identity.PublicKeyHex, vData)
+
+	entries := c.dht.GetValuesWithPrefix("vote:" + marketID + ":")
+	var votes []OracleVote
+	yesCount, noCount := 0, 0
+	for _, val := range entries {
+		var v OracleVote
+		if err := json.Unmarshal(val, &v); err == nil && verifySignature(v.OraclePub, v.CanonicalBytes(), v.Signature) {
+			votes = append(votes, v)
+			if v.Outcome == "Yes" {
+				yesCount++
+			} else if v.Outcome == "No" {
+				noCount++
+			}
+		}
+	}
+
+	if yesCount != noCount {
+		finalOutcome := "Yes"
+		if noCount > yesCount {
+			finalOutcome = "No"
+		}
+		var blockHeight uint64
+		if c.monero != nil {
+			blockHeight, _ = c.monero.GetBlockHeight()
+		}
+		proof := ResolutionProof{
+			MarketID:            marketID,
+			FinalOutcome:        finalOutcome,
+			ResolvedBlockHeight: blockHeight,
+			ResolvedAt:          time.Now().UTC(),
+			Votes:               votes,
+			OraclePubKey:        c.identity.PublicKeyHex,
+		}
+		pRaw, _ := json.Marshal(proof)
+		if sig, err := signData(c.identity.PrivateKeyHex, pRaw); err == nil {
+			proof.Signature = sig
+		}
+		pData, _ := json.Marshal(proof)
+		c.dht.StoreValue("resolution:"+marketID, pData)
+		fmt.Printf("ResolutionProof published at block %d: %s (%d Yes / %d No).\n",
+			blockHeight, finalOutcome, yesCount, noCount)
+	}
+}
+
+func (c *PredictionClient) settleHappyPath() {
+	if c.monero == nil {
+		fmt.Println("Monero wallet RPC is required.")
+		return
+	}
+	vaultID := c.readLine("Vault ID: ")
+	vault, idx := c.findLocalVault(vaultID)
+	if vault == nil {
+		fmt.Println("Vault not found.")
+		return
+	}
+	mRaw, ok := c.dht.GetValue("market:" + vault.MarketID)
+	if !ok {
+		fmt.Println("Market record not found.")
+		return
+	}
+	var market Market
+	_ = json.Unmarshal(mRaw, &market)
+
+	rRaw, ok := c.dht.GetValue("resolution:" + vault.MarketID)
+	if !ok {
+		fmt.Println("Market has no ResolutionProof on DHT yet.")
+		return
+	}
+	var proof ResolutionProof
+	_ = json.Unmarshal(rRaw, &proof)
+
+	winnerAddr, winnerI2P := vault.BettorPayoutAddr, vault.BettorI2P
+	if proof.FinalOutcome == market.MakerSide {
+		winnerAddr, winnerI2P = market.CreatorPayoutAddr, market.CreatorI2P
+	}
+
+	totalPool := vault.BettorWagerPiconero + vault.MakerCounterPiconero
+	winnerAmt, oracleFee := ComputePayoutSplit(totalPool)
+
+	dests := []walletrpc.Destination{
+		{Address: winnerAddr, Amount: winnerAmt},
+		{Address: market.OraclePoolPayoutAddr, Amount: oracleFee},
+	}
+	txHex, err := c.monero.CreateMultisigPayoutTx(vault.WalletName, dests)
+	if err != nil {
+		fmt.Printf("Failed to build 1-of-3 payout tx: %v\n", err)
+		return
+	}
+	exportedInfo, _ := c.monero.ExportMultisigInfo(vault.WalletName)
+
+	pkg := PayoutPackage{
+		MarketID:      vault.MarketID,
+		VaultID:       vault.VaultID,
+		Nonce:         randomNonce(),
+		Timestamp:     time.Now().UTC(),
+		TxDataHex:     txHex,
+		ExportedInfo:  exportedInfo,
+		WinnerAddress: winnerAddr,
+		WinnerAmount:  winnerAmt,
+		OracleAddress: market.OraclePoolPayoutAddr,
+		OracleAmount:  oracleFee,
+		Proof:         proof,
+		SignerRole:    "loser",
+		SenderPubKey:  c.identity.PublicKeyHex,
+	}
+	payload, _ := json.Marshal(pkg)
+
+	resp, err := c.dht.SendDirect(winnerI2P, DHTMessage{
+		Type:    "PAYOUT_HAPPY",
+		Payload: payload,
+	})
+	if err != nil || resp.Error != "" {
+		fmt.Printf("Happy path failed: %v %s\n", err, resp.Error)
+		return
+	}
+
+	vault.Status = "settled"
+	c.identity.Vaults[idx] = *vault
+	_ = SaveIdentity(c.dataDir, c.identity, c.helper)
+	fmt.Println("Happy Path settlement complete!")
+}
+
+func (c *PredictionClient) claimFallbackPath() {
+	if c.monero == nil {
+		fmt.Println("Monero wallet RPC is required.")
+		return
+	}
+	vaultID := c.readLine("Vault ID: ")
+	vault, idx := c.findLocalVault(vaultID)
+	if vault == nil {
+		fmt.Println("Vault not found.")
+		return
+	}
+	mRaw, ok := c.dht.GetValue("market:" + vault.MarketID)
+	if !ok {
+		fmt.Println("Market record not found.")
+		return
+	}
+	var market Market
+	_ = json.Unmarshal(mRaw, &market)
+
+	rRaw, ok := c.dht.GetValue("resolution:" + vault.MarketID)
+	if !ok {
+		fmt.Println("Market has no ResolutionProof on DHT yet.")
+		return
+	}
+	var proof ResolutionProof
+	_ = json.Unmarshal(rRaw, &proof)
+
+	winnerAddr := vault.BettorPayoutAddr
+	if proof.FinalOutcome == market.MakerSide {
+		winnerAddr = market.CreatorPayoutAddr
+	}
+	totalPool := vault.BettorWagerPiconero + vault.MakerCounterPiconero
+	winnerAmt, oracleFee := ComputePayoutSplit(totalPool)
+
+	dests := []walletrpc.Destination{
+		{Address: winnerAddr, Amount: winnerAmt},
+		{Address: market.OraclePoolPayoutAddr, Amount: oracleFee},
+	}
+	txHex, err := c.monero.CreateMultisigPayoutTx(vault.WalletName, dests)
+	if err != nil {
+		fmt.Printf("Failed to build 1-of-3 fallback tx: %v\n", err)
+		return
+	}
+	exportedInfo, _ := c.monero.ExportMultisigInfo(vault.WalletName)
+
+	pkg := PayoutPackage{
+		MarketID:      vault.MarketID,
+		VaultID:       vault.VaultID,
+		Nonce:         randomNonce(),
+		Timestamp:     time.Now().UTC(),
+		TxDataHex:     txHex,
+		ExportedInfo:  exportedInfo,
+		WinnerAddress: winnerAddr,
+		WinnerAmount:  winnerAmt,
+		OracleAddress: market.OraclePoolPayoutAddr,
+		OracleAmount:  oracleFee,
+		Proof:         proof,
+		SignerRole:    "winner_fallback",
+		SenderPubKey:  c.identity.PublicKeyHex,
+	}
+	payload, _ := json.Marshal(pkg)
+
+	resp, err := c.dht.SendDirect(market.OraclePoolI2P, DHTMessage{
+		Type:    "PAYOUT_FALLBACK",
+		Payload: payload,
+	})
+	if err != nil || resp.Error != "" {
+		fmt.Printf("Oracle Pool declined fallback: %v %s\n", err, resp.Error)
+		return
+	}
+
+	var respPkg PayoutPackage
+	if err := json.Unmarshal(resp.Payload, &respPkg); err != nil || respPkg.SignedTxHex == "" {
+		fmt.Println("Invalid signed tx from Oracle Pool.")
+		return
+	}
+
+	txHashes, err := c.monero.SubmitMultisig(vault.WalletName, respPkg.SignedTxHex)
+	if err != nil {
+		fmt.Printf("SubmitMultisig failed: %v\n", err)
+		return
+	}
+
+	txHash := ""
+	if len(txHashes) > 0 {
+		txHash = txHashes[0]
+	}
+	vault.Status = "settled"
+	vault.SettlementTxHash = txHash
+	c.identity.Vaults[idx] = *vault
+	_ = SaveIdentity(c.dataDir, c.identity, c.helper)
+	fmt.Printf("Fallback settlement broadcasted! TxHash: %s\n", txHash)
+}
+
+func (c *PredictionClient) claimPartialFundingRefund() {
+	if c.monero == nil {
+		fmt.Println("Monero wallet RPC is required.")
+		return
+	}
+	vaultID := c.readLine("Vault ID to refund: ")
+	vault, idx := c.findLocalVault(vaultID)
+	if vault == nil {
+		fmt.Println("Vault not found.")
+		return
+	}
+	mRaw, ok := c.dht.GetValue("market:" + vault.MarketID)
+	if !ok {
+		fmt.Println("Market record not found.")
+		return
+	}
+	var market Market
+	_ = json.Unmarshal(mRaw, &market)
+
+	refundAmt := vault.BettorWagerPiconero
+	if c.identity.PublicKeyHex == market.CreatorPubKey {
+		refundAmt = vault.MakerCounterPiconero
+	}
+
+	dests := []walletrpc.Destination{
+		{Address: c.identity.PayoutAddress, Amount: refundAmt},
+	}
+	txHex, err := c.monero.CreateMultisigPayoutTx(vault.WalletName, dests)
+	if err != nil {
+		fmt.Printf("Failed to build refund tx: %v\n", err)
+		return
+	}
+	exportedInfo, _ := c.monero.ExportMultisigInfo(vault.WalletName)
+
+	pkg := PayoutPackage{
+		MarketID:      vault.MarketID,
+		VaultID:       vault.VaultID,
+		Nonce:         randomNonce(),
+		Timestamp:     time.Now().UTC(),
+		TxDataHex:     txHex,
+		ExportedInfo:  exportedInfo,
+		WinnerAddress: c.identity.PayoutAddress,
+		WinnerAmount:  refundAmt,
+		SignerRole:    "refund",
+		SenderPubKey:  c.identity.PublicKeyHex,
+	}
+	payload, _ := json.Marshal(pkg)
+
+	resp, err := c.dht.SendDirect(market.OraclePoolI2P, DHTMessage{
+		Type:    "REFUND_REQUEST",
+		Payload: payload,
+	})
+	if err != nil || resp.Error != "" {
+		fmt.Printf("Refund declined: %v %s\n", err, resp.Error)
+		return
+	}
+
+	var respPkg PayoutPackage
+	_ = json.Unmarshal(resp.Payload, &respPkg)
+	txHashes, err := c.monero.SubmitMultisig(vault.WalletName, respPkg.SignedTxHex)
+	if err != nil {
+		fmt.Printf("SubmitMultisig failed: %v\n", err)
+		return
+	}
+	vault.Status = "refunded"
+	if len(txHashes) > 0 {
+		vault.SettlementTxHash = txHashes[0]
+	}
+	c.identity.Vaults[idx] = *vault
+	_ = SaveIdentity(c.dataDir, c.identity, c.helper)
+	fmt.Printf("Partial-funding refund broadcasted! TxHash: %s\n", vault.SettlementTxHash)
+}
+
+func (c *PredictionClient) findLocalVault(vaultID string) (*MultisigVault, int) {
+	for i := range c.identity.Vaults {
+		if c.identity.Vaults[i].VaultID == vaultID {
+			return &c.identity.Vaults[i], i
+		}
+	}
+	return nil, -1
+}
+
+func (c *PredictionClient) showMyMarketsAndVaults() {
+	fmt.Printf("Active Markets (%d):\n", len(c.identity.ActiveMarkets))
+	for _, m := range c.identity.ActiveMarkets {
+		fmt.Printf("  - [%s] %s (%s)\n", m.ID, m.Question, m.Status)
+	}
+	fmt.Printf("Isolated 2-of-3 Vaults (%d):\n", len(c.identity.Vaults))
+	for _, v := range c.identity.Vaults {
+		fmt.Printf("  - [%s] Wallet: %s | Addr: %s | Status: %s\n",
+			v.VaultID, v.WalletName, v.SharedVaultAddress, v.Status)
+	}
+}
+
+func (c *PredictionClient) announceOracle() {
+	stakeStr := c.readLine("Oracle stake in XMR (minimum 10.0): ")
+	stakeXMR, err := strconv.ParseFloat(stakeStr, 64)
+	if err != nil {
+		fmt.Println("Invalid stake amount.")
+		return
+	}
+	if err := c.oracles.AnnounceAsOracle(uint64(stakeXMR * 1e12)); err != nil {
+		fmt.Printf("Failed to announce as oracle pool: %v\n", err)
+		return
+	}
+	_ = SaveIdentity(c.dataDir, c.identity, c.helper)
+	fmt.Println("Announced as Oracle Pool on DHT.")
+}
+
+func (c *PredictionClient) showIdentity() {
+	fmt.Printf("Public Key:     %s\n", c.identity.PublicKeyHex)
+	fmt.Printf("I2P Address:    %s\n", c.identity.I2PAddr)
+	fmt.Printf("Payout Address: %s\n", c.identity.PayoutAddress)
+	fmt.Printf("Is Oracle Pool: %v\n", c.identity.IsOracle)
+}
+
+func (c *PredictionClient) checkBalance() {
+	if c.monero == nil {
+		fmt.Println("Monero RPC is not connected.")
+		return
+	}
+	total, unlocked, err := c.monero.GetBalance()
+	if err != nil {
+		fmt.Printf("Error fetching balance: %v\n", err)
+		return
+	}
+	fmt.Printf("Total Balance:    %.6f XMR\n", float64(total)/1e12)
+	fmt.Printf("Unlocked Balance: %.6f XMR\n", float64(unlocked)/1e12)
+}
+
+func (c *PredictionClient) managePeersAndStatus() {
+	fmt.Printf("Known DHT Peers: %d | Active Oracle Pools: %d\n",
+		c.dht.GetPeerCount(), len(c.oracles.GetActiveOracles()))
+	if c.monero != nil {
+		if h, err := c.monero.GetBlockHeight(); err == nil {
+			fmt.Printf("Monero Height:   %d\n", h)
+		}
+	}
+	addr := c.readLine("Add peer I2P address (or press Enter to skip): ")
+	if addr != "" {
+		if err := c.dht.AddPeer(addr); err != nil {
+			fmt.Printf("Failed to add peer: %v\n", err)
+			return
+		}
+		c.identity.KnownPeers = append(c.identity.KnownPeers, addr)
+		_ = SaveIdentity(c.dataDir, c.identity, c.helper)
+		fmt.Println("Peer added.")
+	}
+}
+
+func main() {
+	reader := bufio.NewReader(os.Stdin)
+
+	fmt.Print("Data directory [./pm_data]: ")
+	dataDir, _ := reader.ReadString('\n')
+	dataDir = strings.TrimSpace(dataDir)
+	if dataDir == "" {
+		dataDir = "./pm_data"
+	}
+
+	fmt.Print("Identity password: ")
+	password, _ := reader.ReadString('\n')
+	password = strings.TrimSpace(password)
+
+	id, helper, err := LoadIdentity(dataDir, password)
+	if err != nil {
+		fmt.Printf("No existing identity loaded (%v). Creating a new one...\n", err)
+		id, helper, err = CreateNewIdentity(password)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to create identity: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	samAddr := os.Getenv("I2P_SAM_ADDR")
+	if samAddr == "" {
+		samAddr = DefaultSAMAddress
+	}
+	i2pNet, err := NewI2PNetwork(samAddr, "internetzero-pm", id.I2PKeysBoth)
+	if err != nil {
+		fmt.Printf("Warning: I2P unavailable (%v). Running in offline/local mode.\n", err)
+	} else {
+		id.I2PAddr = i2pNet.GetBase32Address()
+		id.I2PKeysBoth = i2pNet.ExportKeys()
+	}
+
+	walletRPC := os.Getenv("XMR_WALLET_RPC")
+	daemonRPC := os.Getenv("XMR_DAEMON_RPC")
+	rpcUser := os.Getenv("XMR_RPC_USER")
+	rpcPass := os.Getenv("XMR_RPC_PASS")
+	walletPass := os.Getenv("XMR_WALLET_PASS")
+
+	moneroClient, err := NewMoneroClient(walletRPC, daemonRPC, rpcUser, rpcPass, walletPass)
+	if err != nil {
+		fmt.Printf("Warning: Monero Wallet RPC unavailable (%v).\n", err)
+	} else if id.PayoutAddress == "" {
+		if addr, _, err := moneroClient.GenerateSubaddress(0, "internetzero-payout"); err == nil {
+			id.PayoutAddress = addr
+		}
+	}
+
+	_ = SaveIdentity(dataDir, id, helper)
+
+	client := NewPredictionClient(dataDir, id, helper, i2pNet, moneroClient, reader)
+	client.Run()
+}
+
+
