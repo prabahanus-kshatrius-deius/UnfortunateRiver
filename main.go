@@ -612,4 +612,563 @@ type PayoutPackage struct {
 	MarketID     string           `json:"market_id"`
 	MultisigTx   string           `json:"multisig_tx"`
 	Proof        *ResolutionProof `json:"proof,omitempty"`
-	SenderPubKey string           `
+		SenderPubKey string           `json:"sender_pub_key"`
+	Nonce        string           `json:"nonce"`
+	Timestamp    int64            `json:"timestamp"`
+	Signature    string           `json:"signature"`
+}
+
+func (p *PayoutPackage) CanonicalBytes() []byte {
+	payload := struct {
+		Genesis      string `json:"genesis"`
+		VaultID      string `json:"vault_id"`
+		MarketID     string `json:"market_id"`
+		MultisigTx   string `json:"multisig_tx"`
+		SenderPubKey string `json:"sender_pub_key"`
+		Nonce        string `json:"nonce"`
+		Timestamp    int64  `json:"timestamp"`
+	}{
+		Genesis:      GenesisHash,
+		VaultID:      p.VaultID,
+		MarketID:     p.MarketID,
+		MultisigTx:   p.MultisigTx,
+		SenderPubKey: p.SenderPubKey,
+		Nonce:        p.Nonce,
+		Timestamp:    p.Timestamp,
+	}
+	b, _ := json.Marshal(payload)
+	return b
+}
+
+type VaultInitPackage struct {
+	Vault     MultisigVault `json:"vault"`
+	Nonce     string        `json:"nonce"`
+	Timestamp int64         `json:"timestamp"`
+	Signature string        `json:"signature"`
+}
+
+func (v *VaultInitPackage) CanonicalBytes() []byte {
+	payload := struct {
+		Genesis   string `json:"genesis"`
+		VaultID   string `json:"vault_id"`
+		MarketID  string `json:"market_id"`
+		MakerPub  string `json:"maker_pub"`
+		BettorPub string `json:"bettor_pub"`
+		OraclePub string `json:"oracle_pub"`
+		Nonce     string `json:"nonce"`
+		Timestamp int64  `json:"timestamp"`
+	}{
+		Genesis:   GenesisHash,
+		VaultID:   v.Vault.VaultID,
+		MarketID:  v.Vault.MarketID,
+		MakerPub:  v.Vault.MakerPubKey,
+		BettorPub: v.Vault.BettorPubKey,
+		OraclePub: v.Vault.OraclePubKey,
+		Nonce:     v.Nonce,
+		Timestamp: v.Timestamp,
+	}
+	b, _ := json.Marshal(payload)
+	return b
+}
+
+type VaultMultisigMsg struct {
+	VaultID      string `json:"vault_id"`
+	Round        int    `json:"round"`
+	SenderPubKey string `json:"sender_pub_key"`
+	Info         string `json:"info"`
+	VaultAddress string `json:"vault_address,omitempty"`
+	Nonce        string `json:"nonce"`
+	Timestamp    int64  `json:"timestamp"`
+	Signature    string `json:"signature"`
+}
+
+func (m *VaultMultisigMsg) CanonicalBytes() []byte {
+	payload := struct {
+		Genesis      string `json:"genesis"`
+		VaultID      string `json:"vault_id"`
+		Round        int    `json:"round"`
+		SenderPubKey string `json:"sender_pub_key"`
+		Info         string `json:"info"`
+		VaultAddress string `json:"vault_address,omitempty"`
+		Nonce        string `json:"nonce"`
+		Timestamp    int64  `json:"timestamp"`
+	}{
+		Genesis:      GenesisHash,
+		VaultID:      m.VaultID,
+		Round:        m.Round,
+		SenderPubKey: m.SenderPubKey,
+		Info:         m.Info,
+		VaultAddress: m.VaultAddress,
+		Nonce:        m.Nonce,
+		Timestamp:    m.Timestamp,
+	}
+	b, _ := json.Marshal(payload)
+	return b
+}
+
+type VaultFundingNotify struct {
+	VaultID      string `json:"vault_id"`
+	SenderPubKey string `json:"sender_pub_key"`
+	TxID         string `json:"tx_id"`
+	TxKey        string `json:"tx_key"`
+	Nonce        string `json:"nonce"`
+	Timestamp    int64  `json:"timestamp"`
+	Signature    string `json:"signature"`
+}
+
+func (n *VaultFundingNotify) CanonicalBytes() []byte {
+	payload := struct {
+		Genesis      string `json:"genesis"`
+		VaultID      string `json:"vault_id"`
+		SenderPubKey string `json:"sender_pub_key"`
+		TxID         string `json:"tx_id"`
+		TxKey        string `json:"tx_key"`
+		Nonce        string `json:"nonce"`
+		Timestamp    int64  `json:"timestamp"`
+	}{
+		Genesis:      GenesisHash,
+		VaultID:      n.VaultID,
+		SenderPubKey: n.SenderPubKey,
+		TxID:         n.TxID,
+		TxKey:        n.TxKey,
+		Nonce:        n.Nonce,
+		Timestamp:    n.Timestamp,
+	}
+	b, _ := json.Marshal(payload)
+	return b
+}
+
+type SettlementReceipt struct {
+	VaultID    string `json:"vault_id"`
+	MarketID   string `json:"market_id"`
+	PayoutTxID string `json:"payout_tx_id"`
+	Status     string `json:"status"`
+	SettledAt  int64  `json:"settled_at"`
+}
+
+// =============================================================================
+// 4. UTILITY, PARSING, NONCE & SIGNATURE HELPERS
+// =============================================================================
+
+func sha256Hash(data string) string {
+	h := sha256.Sum256([]byte(data))
+	return hex.EncodeToString(h[:])
+}
+
+func sha256HashToID(data string) [20]byte {
+	h := sha256.Sum256([]byte(data))
+	var id [20]byte
+	copy(id[:], h[:20])
+	return id
+}
+
+func randomNonce() string {
+	b := make([]byte, 16)
+	_, _ = io.ReadFull(rand.Reader, b)
+	return hex.EncodeToString(b)
+}
+
+func shortID(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+func deduplicateStrings(items []string) []string {
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func isValidI2PAddress(addr string) bool {
+	return i2pB32Regex.MatchString(strings.ToLower(strings.TrimSpace(addr)))
+}
+
+func isValidVaultID(id string) bool {
+	return vaultIDRegex.MatchString(id)
+}
+
+func parseXMRToPiconero(s string) (uint64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.HasPrefix(s, "-") {
+		return 0, errors.New("invalid XMR amount")
+	}
+	rat, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return 0, fmt.Errorf("cannot parse XMR amount %q", s)
+	}
+	scale := new(big.Rat).SetInt64(int64(PiconerosPerXMR))
+	scaled := new(big.Rat).Mul(rat, scale)
+	if !scaled.IsInt() {
+		return 0, errors.New("XMR amount exceeds 12 decimal places")
+	}
+	num := scaled.Num()
+	if !num.IsUint64() {
+		return 0, errors.New("XMR amount overflows uint64")
+	}
+	return num.Uint64(), nil
+}
+
+func FormatXMR(piconero uint64) string {
+	whole := piconero / PiconerosPerXMR
+	frac := piconero % PiconerosPerXMR
+	return fmt.Sprintf("%d.%012d XMR", whole, frac)
+}
+
+func signData(privHex string, msg []byte) (string, error) {
+	privBytes, err := hex.DecodeString(privHex)
+	if err != nil {
+		return "", err
+	}
+	if len(privBytes) != ed25519.PrivateKeySize {
+		return "", errors.New("invalid ed25519 private key length")
+	}
+	sig := ed25519.Sign(ed25519.PrivateKey(privBytes), msg)
+	return hex.EncodeToString(sig), nil
+}
+
+func verifySignature(pubHex string, msg []byte, sigHex string) bool {
+	pubBytes, err := hex.DecodeString(pubHex)
+	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		return false
+	}
+	sigBytes, err := hex.DecodeString(sigHex)
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return false
+	}
+	return ed25519.Verify(ed25519.PublicKey(pubBytes), msg, sigBytes)
+}
+
+type NonceTracker struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+func NewNonceTracker() *NonceTracker {
+	return &NonceTracker{seen: make(map[string]time.Time)}
+}
+
+func (nt *NonceTracker) CheckAndMark(nonce string, ts int64) bool {
+	if nonce == "" {
+		return false
+	}
+	now := time.Now()
+	msgTime := time.Unix(ts, 0)
+	if now.Sub(msgTime) > NonceReplayWindow || msgTime.Sub(now) > 5*time.Minute {
+		return false
+	}
+	nt.mu.Lock()
+	defer nt.mu.Unlock()
+
+	if _, exists := nt.seen[nonce]; exists {
+		return false
+	}
+
+	// Deterministic eviction: prune expired entries first, then oldest entries by timestamp
+	if len(nt.seen) >= MaxNonceEntries {
+		for k, t := range nt.seen {
+			if now.Sub(t) > NonceReplayWindow {
+				delete(nt.seen, k)
+			}
+		}
+		if len(nt.seen) >= MaxNonceEntries {
+			type kv struct {
+				k string
+				t time.Time
+			}
+			entries := make([]kv, 0, len(nt.seen))
+			for k, t := range nt.seen {
+				entries = append(entries, kv{k: k, t: t})
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i].t.Before(entries[j].t)
+			})
+			evictCount := len(entries) / 4
+			if evictCount < 1 {
+				evictCount = 1
+			}
+			for i := 0; i < evictCount; i++ {
+				delete(nt.seen, entries[i].k)
+			}
+		}
+	}
+
+	nt.seen[nonce] = now
+	return true
+}
+
+// =============================================================================
+// 5. SIGNED DHT RECORD & KADEMLIA DHT
+// =============================================================================
+
+type DHTRecord struct {
+	Key       string    `json:"key"`
+	Value     string    `json:"value"`
+	OwnerPub  string    `json:"owner_pub"`
+	Version   int64     `json:"version"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Signature string    `json:"signature"`
+}
+
+func (r *DHTRecord) CanonicalBytes() []byte {
+	payload := struct {
+		Genesis   string `json:"genesis"`
+		Key       string `json:"key"`
+		Value     string `json:"value"`
+		OwnerPub  string `json:"owner_pub"`
+		Version   int64  `json:"version"`
+		ExpiresAt int64  `json:"expires_at"`
+	}{
+		Genesis:   GenesisHash,
+		Key:       r.Key,
+		Value:     r.Value,
+		OwnerPub:  r.OwnerPub,
+		Version:   r.Version,
+		ExpiresAt: r.ExpiresAt.Unix(),
+	}
+	b, _ := json.Marshal(payload)
+	return b
+}
+
+func (r *DHTRecord) IsValid() bool {
+	if r.Key == "" || r.OwnerPub == "" || time.Now().After(r.ExpiresAt) {
+		return false
+	}
+	return verifySignature(r.OwnerPub, r.CanonicalBytes(), r.Signature)
+}
+
+type PeerInfo struct {
+	ID         [20]byte `json:"id"`
+	I2PAddress string   `json:"i2p_address"`
+	LastSeen   int64    `json:"last_seen"`
+}
+
+type KBucket struct {
+	mu    sync.Mutex
+	peers []PeerInfo
+}
+
+func (b *KBucket) Add(peer PeerInfo) {
+	if !isValidI2PAddress(peer.I2PAddress) {
+		return
+	}
+	if peer.ID != sha256HashToID(peer.I2PAddress) {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for i, p := range b.peers {
+		if p.I2PAddress == peer.I2PAddress {
+			b.peers = append(b.peers[:i], b.peers[i+1:]...)
+			b.peers = append(b.peers, peer)
+			return
+		}
+	}
+	if len(b.peers) < KademliaBucketSize {
+		b.peers = append(b.peers, peer)
+	} else {
+		b.peers = append(b.peers[1:], peer)
+	}
+}
+
+func (b *KBucket) Peers() []PeerInfo {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]PeerInfo, len(b.peers))
+	copy(out, b.peers)
+	return out
+}
+
+type SessionData struct {
+	mu      sync.RWMutex
+	records map[string]DHTRecord
+}
+
+func NewSessionData() *SessionData {
+	return &SessionData{records: make(map[string]DHTRecord)}
+}
+
+func (s *SessionData) StoreRecord(rec DHTRecord) error {
+	if !rec.IsValid() {
+		return errors.New("invalid or expired DHT record")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	if existing, ok := s.records[rec.Key]; ok {
+		// Allow overwriting expired records even if OwnerPub differs
+		if !now.After(existing.ExpiresAt) {
+			if existing.OwnerPub != rec.OwnerPub {
+				return errors.New("record owned by another key")
+			}
+			if rec.Version <= existing.Version {
+				return errors.New("stale record version")
+			}
+		}
+	}
+	s.records[rec.Key] = rec
+
+	// Periodically prune expired records
+	if len(s.records) > 1000 {
+		for k, v := range s.records {
+			if now.After(v.ExpiresAt) {
+				delete(s.records, k)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *SessionData) GetRecord(key string) (DHTRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.records[key]
+	if !ok || time.Now().After(rec.ExpiresAt) {
+		return DHTRecord{}, false
+	}
+	return rec, true
+}
+
+func (s *SessionData) GetWithPrefix(prefix string) []DHTRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now()
+	var out []DHTRecord
+	for k, rec := range s.records {
+		if strings.HasPrefix(k, prefix) && !now.After(rec.ExpiresAt) {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+type RateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string][]time.Time
+	limit   int
+	window  time.Duration
+}
+
+func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
+	return &RateLimiter{
+		buckets: make(map[string][]time.Time),
+		limit:   limit,
+		window:  window,
+	}
+}
+
+func (rl *RateLimiter) Allow(peer string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-rl.window)
+	hist := rl.buckets[peer]
+	var valid []time.Time
+	for _, t := range hist {
+		if t.After(cutoff) {
+			valid = append(valid, t)
+		}
+	}
+	if len(valid) >= rl.limit {
+		rl.buckets[peer] = valid
+		return false
+	}
+	rl.buckets[peer] = append(valid, now)
+	return true
+}
+
+type NetworkTransport interface {
+	MyAddress() string
+	DialPeer(ctx context.Context, addr string) (net.Conn, error)
+	StartListener(ctx context.Context, handler func(net.Conn)) error
+	Close() error
+}
+
+type DHTMessage struct {
+	Type   string      `json:"type"`
+	Sender PeerInfo    `json:"sender"`
+	Target string      `json:"target,omitempty"`
+	Record *DHTRecord  `json:"record,omitempty"`
+	Peers  []PeerInfo  `json:"peers,omitempty"`
+	Recs   []DHTRecord `json:"recs,omitempty"`
+	Custom string      `json:"custom,omitempty"`
+}
+
+type KademliaDHT struct {
+	selfID    [20]byte
+	selfAddr  string
+	pubKeyHex string
+	privHex   string
+	transport NetworkTransport
+	buckets   [NodeIDBits]KBucket
+	session   *SessionData
+	limiter   *RateLimiter
+	mu        sync.RWMutex
+	handlers  map[string]func(PeerInfo, string) string
+}
+
+func NewKademliaDHT(pubHex, privHex string, transport NetworkTransport) *KademliaDHT {
+	addr := ""
+	if transport != nil {
+		addr = transport.MyAddress()
+	}
+	return &KademliaDHT{
+		selfID:    sha256HashToID(addr),
+		selfAddr:  addr,
+		pubKeyHex: pubHex,
+		privHex:   privHex,
+		transport: transport,
+		session:   NewSessionData(),
+		limiter:   NewRateLimiter(120, time.Minute),
+		handlers:  make(map[string]func(PeerInfo, string) string),
+	}
+}
+
+func (d *KademliaDHT) RegisterHandler(msgType string, fn func(PeerInfo, string) string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.handlers[msgType] = fn
+}
+
+func (d *KademliaDHT) bucketIndex(id [20]byte) int {
+	for i := 0; i < 20; i++ {
+		xor := d.selfID[i] ^ id[i]
+		if xor != 0 {
+			for bit := 7; bit >= 0; bit-- {
+				if (xor & (1 << uint(bit))) != 0 {
+					return i*8 + (7 - bit)
+				}
+			}
+		}
+	}
+	return NodeIDBits - 1
+}
+
+func (d *KademliaDHT) AddPeer(peer PeerInfo) {
+	if peer.I2PAddress == "" || peer.I2PAddress == d.selfAddr {
+		return
+	}
+	idx := d.bucketIndex(peer.ID)
+	d.buckets[idx].Add(peer)
+}
+
+func (d *KademliaDHT) AllPeers() []PeerInfo {
+	var all []PeerInfo
+	for i := range d.buckets {
+		all = append(all, d.buckets[i].Peers()...)
+	}
+	return all
+}
+
+func (d *KademliaDHT) Bootstrap(ctx context.Context, peerAddrs []string) {
+	
