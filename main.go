@@ -2624,3 +2624,487 @@ func (c *PredictionClient) StartHTTPAPI(ctx context.Context, addr string) {
 		_ = srv.Shutdown(context.Background())
 	}()
 	
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("HTTP API error: %v", err)
+		}
+	}()
+}
+
+func (c *PredictionClient) Run(ctx context.Context, apiAddr string) {
+	if c.network != nil {
+		go func() {
+			if err := c.network.StartListener(ctx, c.dht.HandleConnection); err != nil {
+				log.Printf("I2P listener stopped: %v", err)
+			}
+		}()
+		c.identity.mu.RLock()
+		peers := append([]string{}, c.identity.KnownPeers...)
+		c.identity.mu.RUnlock()
+		if len(peers) > 0 {
+			go c.dht.Bootstrap(ctx, peers)
+		}
+	}
+	go c.settlement.StartWatchtower(ctx)
+	if apiAddr != "" {
+		c.StartHTTPAPI(ctx, apiAddr)
+	}
+
+	reader := bufio.NewReader(os.Stdin)
+	for {
+		fmt.Println("\n=== UnfortunateRiver Prediction Market ===")
+		fmt.Printf("I2P: %s | PubKey: %s\n", c.identity.I2PAddress, shortID(c.identity.PubKeyHex, 16))
+		fmt.Printf("Min Bet: %s | Oracle Deposit: %s\n", FormatXMR(DefaultMinBetPiconero), FormatXMR(MinOracleStakePiconero))
+		fmt.Println("1. Post Market")
+		fmt.Println("2. Browse & Search Markets")
+		fmt.Println("3. Accept / Bet on Market (Create 2-of-3 Multisig Vault)")
+		fmt.Println("4. Announce as Oracle (0.50 XMR deposit)")
+		fmt.Println("5. View Active Oracles")
+		fmt.Println("6. Vote / Resolve Market")
+		fmt.Println("7. Submit Dispute Proof")
+		fmt.Println("8. Export Settlement Receipt")
+		fmt.Println("9. Export / Import Encrypted Recovery Bundle")
+		fmt.Println("10. Show Identity & Add Peer")
+		fmt.Println("0. Exit")
+		fmt.Print("> ")
+
+		choice, _ := reader.ReadString('\n')
+		choice = strings.TrimSpace(choice)
+
+		switch choice {
+		case "1":
+			c.cliPostMarket(ctx, reader)
+		case "2":
+			c.cliBrowseMarkets(ctx, reader)
+		case "3":
+			c.cliAcceptMarket(ctx, reader)
+		case "4":
+			c.cliAnnounceOracle(ctx, reader)
+		case "5":
+			oracles := c.oracles.GetActiveOracles(ctx)
+			fmt.Printf("Active Oracles (%d):\n", len(oracles))
+			for _, o := range oracles {
+				fmt.Printf("- %s... | %s | Stake: %s\n", shortID(o.PubKey, 12), o.I2PAddress, FormatXMR(o.StakeAmount))
+			}
+		case "6":
+			c.cliVoteMarket(ctx, reader)
+		case "7":
+			c.cliDisputeMarket(ctx, reader)
+		case "8":
+			c.cliExportReceipt(reader)
+		case "9":
+			c.cliRecoveryBundle(reader)
+		case "10":
+			fmt.Printf("PubKey: %s\nI2P: %s\nMonero Payout: %s\n", c.identity.PubKeyHex, c.identity.I2PAddress, c.identity.MoneroPayoutAddr)
+			fmt.Print("Add peer b32.i2p address (blank to skip): ")
+			p, _ := reader.ReadString('\n')
+			p = strings.TrimSpace(p)
+			if isValidI2PAddress(p) {
+				c.identity.mu.Lock()
+				c.identity.KnownPeers = deduplicateStrings(append(c.identity.KnownPeers, p))
+				c.identity.mu.Unlock()
+				c.dht.Bootstrap(ctx, []string{p})
+				_ = SaveIdentity(c.dataDir, c.identity, c.password)
+				fmt.Println("Peer added.")
+			} else if p != "" {
+				fmt.Println("Invalid .b32.i2p address.")
+			}
+		case "0":
+			return
+		}
+	}
+}
+
+func (c *PredictionClient) cliPostMarket(ctx context.Context, reader *bufio.Reader) {
+	fmt.Print("Question: ")
+	q, _ := reader.ReadString('\n')
+	q = strings.TrimSpace(q)
+
+	fmt.Print("Type (1=binary, 2=categorical, 3=scalar): ")
+	tChoice, _ := reader.ReadString('\n')
+	tChoice = strings.TrimSpace(tChoice)
+
+	mType := "binary"
+	outcomes := []string{"YES", "NO"}
+	var makerChoice string
+	var sMin, sMax float64
+	var sUnit string
+
+	switch tChoice {
+	case "2":
+		mType = "categorical"
+		fmt.Print("Comma-separated outcomes: ")
+		rawOut, _ := reader.ReadString('\n')
+		var parsed []string
+		for _, o := range strings.Split(rawOut, ",") {
+			if tr := strings.TrimSpace(o); tr != "" {
+				parsed = append(parsed, tr)
+			}
+		}
+		if len(parsed) < 2 {
+			fmt.Println("At least 2 outcomes required.")
+			return
+		}
+		outcomes = parsed
+	case "3":
+		mType = "scalar"
+		outcomes = nil
+		fmt.Print("Scalar Min: ")
+		minStr, _ := reader.ReadString('\n')
+		sMin, _ = strconv.ParseFloat(strings.TrimSpace(minStr), 64)
+		fmt.Print("Scalar Max: ")
+		maxStr, _ := reader.ReadString('\n')
+		sMax, _ = strconv.ParseFloat(strings.TrimSpace(maxStr), 64)
+		if sMax <= sMin {
+			fmt.Println("Scalar Max must be greater than Scalar Min.")
+			return
+		}
+		fmt.Print("Scalar Unit (e.g. USD): ")
+		uStr, _ := reader.ReadString('\n')
+		sUnit = strings.TrimSpace(uStr)
+	}
+
+	if mType == "binary" || mType == "categorical" {
+		fmt.Printf("Outcomes: %v\nMaker backed outcome: ", outcomes)
+		mc, _ := reader.ReadString('\n')
+		mc = strings.TrimSpace(mc)
+		valid := false
+		for _, o := range outcomes {
+			if strings.EqualFold(o, mc) {
+				makerChoice = o
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			fmt.Println("Maker outcome must match one of the listed outcomes.")
+			return
+		}
+	}
+
+	fmt.Print("Total Liquidity (XMR): ")
+	liqStr, _ := reader.ReadString('\n')
+	liq, err := parseXMRToPiconero(liqStr)
+	if err != nil || liq < MinBetSizePiconero {
+		fmt.Printf("Invalid liquidity: %v\n", err)
+		return
+	}
+
+	fmt.Print("Close block height (0 for default +720 blocks): ")
+	cbStr, _ := reader.ReadString('\n')
+	closeBlock, _ := strconv.ParseUint(strings.TrimSpace(cbStr), 10, 64)
+	if closeBlock == 0 {
+		if h, hErr := c.monero.GetBlockHeight(ctx); hErr == nil {
+			closeBlock = h + 720
+		} else {
+			closeBlock = 720
+		}
+	}
+
+	now := time.Now().Unix()
+	marketID := sha256Hash(c.identity.PubKeyHex + "|" + q + "|" + strconv.FormatInt(now, 10) + "|" + randomNonce())
+
+	pool := c.oracles.GetActiveOracles(ctx)
+	selected := c.oracles.SelectOracles(marketID, pool, DefaultOracleCount)
+	var selPubs, selI2P []string
+	for _, o := range selected {
+		selPubs = append(selPubs, o.PubKey)
+		selI2P = append(selI2P, o.I2PAddress)
+	}
+
+	m := Market{
+		MarketID:               marketID,
+		Question:               q,
+		MarketType:             mType,
+		Outcomes:               outcomes,
+		MakerChoice:            makerChoice,
+		ScalarMin:              sMin,
+		ScalarMax:              sMax,
+		ScalarUnit:             sUnit,
+		MakerPubKey:            c.identity.PubKeyHex,
+		MakerI2P:               c.identity.I2PAddress,
+		MakerMoneroAddr:        c.identity.MoneroPayoutAddr,
+		TotalLiquidityPiconero: liq,
+		MinBetPiconero:         DefaultMinBetPiconero,
+		OddsNumerator:          1,
+		OddsDenominator:        1,
+		CloseBlockHeight:       closeBlock,
+		SelectedOracles:        selPubs,
+		OracleI2PAddrs:         selI2P,
+		CreatedAt:              now,
+		Status:                 "OPEN",
+	}
+	sig, err := signData(c.identity.PrivKeyHex, m.CanonicalBytes())
+	if err != nil {
+		fmt.Printf("Sign market failed: %v\n", err)
+		return
+	}
+	m.Signature = sig
+
+	raw, _ := json.Marshal(m)
+	if err := c.dht.StoreSigned(ctx, "market:"+m.MarketID, string(raw)); err != nil {
+		fmt.Printf("Publish failed: %v\n", err)
+		return
+	}
+	c.identity.mu.Lock()
+	c.identity.ActiveMarkets[m.MarketID] = &m
+	c.identity.mu.Unlock()
+	_ = SaveIdentity(c.dataDir, c.identity, c.password)
+	fmt.Printf("Market posted: %s\n", m.MarketID)
+}
+
+func (c *PredictionClient) cliBrowseMarkets(ctx context.Context, reader *bufio.Reader) {
+	fmt.Print("Search keyword (blank for all): ")
+	kw, _ := reader.ReadString('\n')
+	kw = strings.ToLower(strings.TrimSpace(kw))
+
+	vals := c.dht.GetValuesWithPrefix(ctx, "market:")
+	for _, v := range vals {
+		var m Market
+		if err := json.Unmarshal([]byte(v), &m); err != nil {
+			continue
+		}
+		if !verifySignature(m.MakerPubKey, m.CanonicalBytes(), m.Signature) {
+			continue
+		}
+		if kw != "" && !strings.Contains(strings.ToLower(m.Question), kw) {
+			continue
+		}
+		c.identity.mu.Lock()
+		c.identity.ActiveMarkets[m.MarketID] = &m
+		c.identity.mu.Unlock()
+		fmt.Printf("- [%s] %s (%s) | Maker: %s | Pool: %s | Status: %s\n",
+			shortID(m.MarketID, 12), m.Question, m.MarketType, m.MakerChoice, FormatXMR(m.TotalLiquidityPiconero), m.Status)
+	}
+}
+
+func (c *PredictionClient) cliAcceptMarket(ctx context.Context, reader *bufio.Reader) {
+	fmt.Print("Market ID: ")
+	mID, _ := reader.ReadString('\n')
+	mID = strings.TrimSpace(mID)
+
+	c.identity.mu.RLock()
+	market, ok := c.identity.ActiveMarkets[mID]
+	c.identity.mu.RUnlock()
+	if !ok {
+		if raw, found := c.dht.GetValue(ctx, "market:"+mID); found {
+			var m Market
+			if json.Unmarshal([]byte(raw), &m) == nil && verifySignature(m.MakerPubKey, m.CanonicalBytes(), m.Signature) {
+				market = &m
+				ok = true
+			}
+		}
+	}
+	if !ok {
+		fmt.Println("Market not found.")
+		return
+	}
+
+	var bettorChoice string
+	if market.MarketType == "binary" || market.MarketType == "categorical" {
+		fmt.Printf("Outcomes: %v (Maker backed: %s)\nYour outcome: ", market.Outcomes, market.MakerChoice)
+		bc, _ := reader.ReadString('\n')
+		bc = strings.TrimSpace(bc)
+		valid := false
+		for _, o := range market.Outcomes {
+			if strings.EqualFold(o, bc) {
+				bettorChoice = o
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			fmt.Println("Invalid outcome.")
+			return
+		}
+		if strings.EqualFold(bettorChoice, market.MakerChoice) {
+			fmt.Println("Note: Both Maker and Bettor chose the same outcome; settlement will refund both parties in a draw.")
+		}
+	}
+
+	fmt.Print("Wager amount (XMR): ")
+	wStr, _ := reader.ReadString('\n')
+	wager, err := parseXMRToPiconero(wStr)
+	if err != nil || wager < market.MinBetPiconero {
+		fmt.Printf("Invalid wager: %v\n", err)
+		return
+	}
+
+	oraclePub, oracleI2P := "", ""
+	if len(market.SelectedOracles) > 0 {
+		oraclePub = market.SelectedOracles[0]
+		if len(market.OracleI2PAddrs) > 0 {
+			oracleI2P = market.OracleI2PAddrs[0]
+		}
+	}
+
+	vaultID := sha256Hash(market.MarketID + "|" + c.identity.PubKeyHex + "|" + randomNonce())
+	vault := MultisigVault{
+		VaultID:             vaultID,
+		MarketID:            market.MarketID,
+		WalletName:          "vault_" + shortID(vaultID, 16),
+		MakerPubKey:         market.MakerPubKey,
+		MakerI2P:            market.MakerI2P,
+		MakerMoneroAddr:     market.MakerMoneroAddr,
+		MakerChoice:         market.MakerChoice,
+		MakerWagerPiconero:  wager,
+		BettorPubKey:        c.identity.PubKeyHex,
+		BettorI2P:           c.identity.I2PAddress,
+		BettorMoneroAddr:    c.identity.MoneroPayoutAddr,
+		BettorChoice:        bettorChoice,
+		BettorWagerPiconero: wager,
+		OraclePubKey:        oraclePub,
+		OracleI2P:           oracleI2P,
+		PeerRoundInfos:      make(map[string]string),
+		CreatedAt:           time.Now().Unix(),
+		FundingDeadline:     time.Now().Add(FundingTimeoutHours).Unix(),
+		Status:              "INIT",
+	}
+
+	prepInfo, err := c.monero.PrepareMultisig(ctx, vault.WalletName)
+	if err != nil {
+		fmt.Printf("Monero PrepareMultisig failed: %v\n", err)
+		return
+	}
+	vault.LocalPrepareInfo = prepInfo
+	vault.Status = "KEY_EXCHANGE"
+
+	initPkg := VaultInitPackage{
+		Vault:     vault,
+		Nonce:     randomNonce(),
+		Timestamp: time.Now().Unix(),
+	}
+	sig, err := signData(c.identity.PrivKeyHex, initPkg.CanonicalBytes())
+	if err != nil {
+		fmt.Printf("Sign failed: %v\n", err)
+		return
+	}
+	initPkg.Signature = sig
+	rawPkg, _ := json.Marshal(initPkg)
+
+	resp, err := c.dht.SendDirect(ctx, market.MakerI2P, DHTMessage{
+		Type:   MSG_VAULT_INIT,
+		Sender: PeerInfo{ID: c.dht.selfID, I2PAddress: c.dht.selfAddr, LastSeen: time.Now().Unix()},
+		Custom: string(rawPkg),
+	})
+	if err != nil || resp == nil || !strings.HasPrefix(resp.Custom, "OK:") {
+		fmt.Printf("Maker vault init failed: %v\n", err)
+		return
+	}
+	vault.PeerRoundInfos["r0:"+market.MakerPubKey] = strings.TrimPrefix(resp.Custom, "OK:")
+
+	c.identity.mu.Lock()
+	c.identity.Vaults[vault.VaultID] = &vault
+	c.identity.mu.Unlock()
+	_ = SaveIdentity(c.dataDir, c.identity, c.password)
+	fmt.Printf("Vault %s initialized and in KEY_EXCHANGE.\n", vault.VaultID)
+}
+
+func (c *PredictionClient) cliAnnounceOracle(ctx context.Context, reader *bufio.Reader) {
+	fmt.Print("Stake Amount (XMR, min 0.50): ")
+	amtStr, _ := reader.ReadString('\n')
+	amt, err := parseXMRToPiconero(amtStr)
+	if err != nil {
+		fmt.Printf("Invalid amount: %v\n", err)
+		return
+	}
+	fmt.Print("Stake TxID (64 hex chars): ")
+	txid, _ := reader.ReadString('\n')
+	fmt.Print("Stake Proof (Monero tx proof): ")
+	proof, _ := reader.ReadString('\n')
+
+	if err := c.oracles.AnnounceAsOracle(ctx, amt, strings.TrimSpace(txid), strings.TrimSpace(proof)); err != nil {
+		fmt.Printf("Announce failed: %v\n", err)
+		return
+	}
+	_ = SaveIdentity(c.dataDir, c.identity, c.password)
+	fmt.Println("Announced as oracle.")
+}
+
+func (c *PredictionClient) cliVoteMarket(ctx context.Context, reader *bufio.Reader) {
+	fmt.Print("Market ID: ")
+	mID, _ := reader.ReadString('\n')
+	mID = strings.TrimSpace(mID)
+
+	c.identity.mu.RLock()
+	market, ok := c.identity.ActiveMarkets[mID]
+	c.identity.mu.RUnlock()
+	if !ok {
+		fmt.Println("Market not found locally; browse markets first.")
+		return
+	}
+
+	isSelected := false
+	for _, pub := range market.SelectedOracles {
+		if pub == c.identity.PubKeyHex {
+			isSelected = true
+			break
+		}
+	}
+	if !isSelected {
+		fmt.Println("You are not a selected oracle for this market.")
+		return
+	}
+
+	height, err := c.monero.GetBlockHeight(ctx)
+	if err != nil {
+		fmt.Printf("Warning: could not fetch block height (%v)\n", err)
+	} else if height < market.CloseBlockHeight {
+		fmt.Printf("Market has not closed yet (current %d < close %d).\n", height, market.CloseBlockHeight)
+		return
+	}
+
+	fmt.Print("Winning outcome (or DRAW/CANCEL/INVALID): ")
+	outcome, _ := reader.ReadString('\n')
+	outcome = strings.TrimSpace(outcome)
+
+	var scalarVal float64
+	if market.MarketType == "scalar" {
+		fmt.Print("Scalar value: ")
+		svStr, _ := reader.ReadString('\n')
+		scalarVal, _ = strconv.ParseFloat(strings.TrimSpace(svStr), 64)
+	}
+
+	vote := OracleVote{
+		MarketID:    mID,
+		OraclePub:   c.identity.PubKeyHex,
+		Outcome:     outcome,
+		ScalarValue: scalarVal,
+		BlockHeight: height,
+		Timestamp:   time.Now().Unix(),
+	}
+	sig, err := signData(c.identity.PrivKeyHex, vote.CanonicalBytes())
+	if err != nil {
+		fmt.Printf("Sign vote failed: %v\n", err)
+		return
+	}
+	vote.Signature = sig
+	raw, _ := json.Marshal(vote)
+	if err := c.dht.StoreSigned(ctx, fmt.Sprintf("oracle_vote:%s:%s", mID, c.identity.PubKeyHex), string(raw)); err != nil {
+		fmt.Printf("Publish vote failed: %v\n", err)
+		return
+	}
+	fmt.Println("Vote published. Checking quorum...")
+
+	// Aggregate votes into ResolutionProof if quorum reached
+	voteVals := c.dht.GetValuesWithPrefix(ctx, "oracle_vote:"+mID+":")
+	var matching []OracleVote
+	for _, vv := range voteVals {
+		var ov OracleVote
+		if json.Unmarshal([]byte(vv), &ov) == nil && verifySignature(ov.OraclePub, ov.CanonicalBytes(), ov.Signature) {
+			if strings.EqualFold(ov.Outcome, outcome) {
+				matching = append(matching, ov)
+			}
+		}
+	}
+	if len(matching) >= OracleQuorum {
+		proof := ResolutionProof{
+			MarketID:        mID,
+			WinningOutcome:  outcome,
+			ScalarResult:    scalarVal,
+			ResolvedAtBlock: height,
+			DisputeDeadline: height + DisputeWindowBlocks,
+			Votes:           matching,
+		}
+		pRaw, _ := json.Marshal(proof)
+		
