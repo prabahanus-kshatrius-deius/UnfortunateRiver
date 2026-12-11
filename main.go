@@ -1,4 +1,3 @@
-go
 package main
 
 import (
@@ -619,4 +618,564 @@ func (b *KBucket) Add(peer *PeerNode) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for i, existing
+    	for i, existing := range b.peers {
+		if existing.ID == peer.ID {
+			existing.LastSeen = peer.LastSeen
+			b.peers = append(append(b.peers[:i], b.peers[i+1:]...), existing)
+			return
+		}
+	}
+	if len(b.peers) < b.max {
+		b.peers = append(b.peers, peer)
+		return
+	}
+	if len(b.peers) > 0 {
+		b.peers = append(b.peers[1:], peer)
+	}
+}
+
+func (b *KBucket) Peers() []*PeerNode {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*PeerNode, len(b.peers))
+	copy(out, b.peers)
+	return out
+}
+
+type RateLimiter struct {
+	mu       sync.Mutex
+	requests map[string][]time.Time
+	limit    int
+	window   time.Duration
+}
+
+func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
+	return &RateLimiter{
+		requests: make(map[string][]time.Time),
+		limit:    limit,
+		window:   window,
+	}
+}
+
+func (rl *RateLimiter) Allow(peer string) bool {
+	if peer == "" {
+		peer = "__anonymous__"
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	now := time.Now()
+	if len(rl.requests) > 10000 {
+		for k, times := range rl.requests {
+			if len(times) == 0 || now.Sub(times[len(times)-1]) > rl.window {
+				delete(rl.requests, k)
+			}
+		}
+	}
+	var valid []time.Time
+	for _, t := range rl.requests[peer] {
+		if now.Sub(t) < rl.window {
+			valid = append(valid, t)
+		}
+	}
+	if len(valid) >= rl.limit {
+		rl.requests[peer] = valid
+		return false
+	}
+	rl.requests[peer] = append(valid, now)
+	return true
+}
+
+type SessionData struct {
+	mu      sync.RWMutex
+	records map[string]*DHTRecord
+}
+
+func NewSessionData() *SessionData {
+	return &SessionData{records: make(map[string]*DHTRecord)}
+}
+
+func (s *SessionData) StoreRecord(rec *DHTRecord) bool {
+	if rec == nil || !rec.IsValid() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.records[rec.Key]; ok {
+		if existing.OwnerPub != rec.OwnerPub || rec.Version <= existing.Version {
+			return false
+		}
+	}
+	s.records[rec.Key] = rec
+	return true
+}
+
+func (s *SessionData) GetRecord(key string) (*DHTRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.records[key]
+	if !ok || rec.ExpiresAt < time.Now().Unix() {
+		return nil, false
+	}
+	return rec, true
+}
+
+func (s *SessionData) GetByPrefix(prefix string) []*DHTRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now().Unix()
+	var out []*DHTRecord
+	for k, rec := range s.records {
+		if strings.HasPrefix(k, prefix) && rec.ExpiresAt >= now {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+type DHTMessage struct {
+	Type     string       `json:"type"`
+	Sender   string       `json:"sender"`
+	TargetID string       `json:"target_id,omitempty"`
+	Key      string       `json:"key,omitempty"`
+	Record   *DHTRecord   `json:"record,omitempty"`
+	Records  []*DHTRecord `json:"records,omitempty"`
+	Peers    []*PeerNode  `json:"peers,omitempty"`
+	Payload  string       `json:"payload,omitempty"`
+}
+
+type NetworkTransport interface {
+	LocalAddress() string
+	DialPeer(ctx context.Context, addr string) (net.Conn, error)
+	StartListener(ctx context.Context, handler func(net.Conn)) error
+	Close() error
+}
+
+type KademliaDHT struct {
+	localID     [20]byte
+	localAddr   string
+	buckets     [NodeIDBits]*KBucket
+	session     *SessionData
+	transport   NetworkTransport
+	rateLimiter *RateLimiter
+	handlersMu  sync.RWMutex
+	handlers    map[string]func(DHTMessage) (*DHTMessage, error)
+	stopOnce    sync.Once
+	stopCh      chan struct{}
+	wg          sync.WaitGroup
+}
+
+func NewKademliaDHT(localAddr string, transport NetworkTransport) *KademliaDHT {
+	d := &KademliaDHT{
+		localID:     sha256HashToID(localAddr),
+		localAddr:   localAddr,
+		session:     NewSessionData(),
+		transport:   transport,
+		rateLimiter: NewRateLimiter(120, time.Minute),
+		handlers:    make(map[string]func(DHTMessage) (*DHTMessage, error)),
+		stopCh:      make(chan struct{}),
+	}
+	for i := 0; i < NodeIDBits; i++ {
+		d.buckets[i] = NewKBucket(KademliaBucketSize)
+	}
+	return d
+}
+
+func (d *KademliaDHT) RegisterHandler(msgType string, h func(DHTMessage) (*DHTMessage, error)) {
+	d.handlersMu.Lock()
+	defer d.handlersMu.Unlock()
+	d.handlers[msgType] = h
+}
+
+func (d *KademliaDHT) getBucketIndex(target [20]byte) int {
+	for i := 0; i < 20; i++ {
+		xor := d.localID[i] ^ target[i]
+		if xor != 0 {
+			for bit := 7; bit >= 0; bit-- {
+				if (xor>>bit)&1 != 0 {
+					return (19-i)*8 + bit
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func xorDistance(a, b [20]byte) [20]byte {
+	var res [20]byte
+	for i := 0; i < 20; i++ {
+		res[i] = a[i] ^ b[i]
+	}
+	return res
+}
+
+func lessDistance(a, b [20]byte) bool {
+	for i := 0; i < 20; i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
+func (d *KademliaDHT) AddPeer(addr string) {
+	if !isValidI2PAddress(addr) || addr == d.localAddr {
+		return
+	}
+	id := sha256HashToID(addr)
+	idx := d.getBucketIndex(id)
+	d.buckets[idx].Add(&PeerNode{
+		ID:         id,
+		I2PAddress: addr,
+		LastSeen:   time.Now().Unix(),
+	})
+}
+
+func (d *KademliaDHT) FindClosest(target [20]byte, count int) []*PeerNode {
+	var all []*PeerNode
+	for i := 0; i < NodeIDBits; i++ {
+		all = append(all, d.buckets[i].Peers()...)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		return lessDistance(xorDistance(all[i].ID, target), xorDistance(all[j].ID, target))
+	})
+	if len(all) > count {
+		all = all[:count]
+	}
+	return all
+}
+
+func (d *KademliaDHT) SendDirect(ctx context.Context, peerAddr string, msg DHTMessage) (*DHTMessage, error) {
+	if d.transport == nil {
+		return nil, errors.New("network transport unavailable (offline mode)")
+	}
+	msg.Sender = d.localAddr
+	conn, err := d.transport.DialPeer(ctx, peerAddr)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	if err := json.NewEncoder(conn).Encode(msg); err != nil {
+		return nil, err
+	}
+	var resp DHTMessage
+	if err := json.NewDecoder(io.LimitReader(conn, MaxMessageBytes)).Decode(&resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (d *KademliaDHT) iterativeLookup(ctx context.Context, target [20]byte) []*PeerNode {
+	shortlist := d.FindClosest(target, KademliaBucketSize)
+	queried := make(map[string]bool)
+	for round := 0; round < 3; round++ {
+		var toQuery []*PeerNode
+		for _, p := range shortlist {
+			if !queried[p.I2PAddress] {
+				toQuery = append(toQuery, p)
+				queried[p.I2PAddress] = true
+				if len(toQuery) >= KademliaAlpha {
+					break
+				}
+			}
+		}
+		if len(toQuery) == 0 {
+			break
+		}
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for _, p := range toQuery {
+			wg.Add(1)
+			go func(addr string) {
+				defer wg.Done()
+				resp, err := d.SendDirect(ctx, addr, DHTMessage{
+					Type:     "FIND_NODE",
+					TargetID: hex.EncodeToString(target[:]),
+				})
+				if err != nil || resp == nil {
+					return
+				}
+				mu.Lock()
+				for _, np := range resp.Peers {
+					d.AddPeer(np.I2PAddress)
+					shortlist = append(shortlist, np)
+				}
+				mu.Unlock()
+			}(p.I2PAddress)
+		}
+		wg.Wait()
+		sort.Slice(shortlist, func(i, j int) bool {
+			return lessDistance(xorDistance(shortlist[i].ID, target), xorDistance(shortlist[j].ID, target))
+		})
+		if len(shortlist) > KademliaBucketSize {
+			shortlist = shortlist[:KademliaBucketSize]
+		}
+	}
+	return shortlist
+}
+
+func (d *KademliaDHT) StoreSigned(ctx context.Context, key, value, pubHex, privHex string) error {
+	now := time.Now().Unix()
+	rec := &DHTRecord{
+		Key:       key,
+		Value:     value,
+		OwnerPub:  pubHex,
+		Version:   now,
+		ExpiresAt: time.Now().Add(DHTRecordTTL).Unix(),
+	}
+	sig, err := signData(privHex, rec.CanonicalBytes())
+	if err != nil {
+		return err
+	}
+	rec.Signature = sig
+	d.session.StoreRecord(rec)
+
+	if d.transport == nil {
+		return nil
+	}
+	peers := d.iterativeLookup(ctx, sha256HashToID(key))
+	if len(peers) > KademliaAlpha*2 {
+		peers = peers[:KademliaAlpha*2]
+	}
+	var wg sync.WaitGroup
+	for _, p := range peers {
+		wg.Add(1)
+		go func(addr string) {
+			defer wg.Done()
+			_, _ = d.SendDirect(ctx, addr, DHTMessage{Type: "STORE", Record: rec})
+		}(p.I2PAddress)
+	}
+	wg.Wait()
+	return nil
+}
+
+func (d *KademliaDHT) GetValue(ctx context.Context, key string) (string, bool) {
+	if rec, ok := d.session.GetRecord(key); ok {
+		return rec.Value, true
+	}
+	if d.transport == nil {
+		return "", false
+	}
+	peers := d.iterativeLookup(ctx, sha256HashToID(key))
+	for _, p := range peers {
+		resp, err := d.SendDirect(ctx, p.I2PAddress, DHTMessage{Type: "GET", Key: key})
+		if err == nil && resp != nil && resp.Record != nil && resp.Record.Key == key {
+			if d.session.StoreRecord(resp.Record) {
+				return resp.Record.Value, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (d *KademliaDHT) GetValuesWithPrefix(ctx context.Context, prefix string) map[string]string {
+	out := make(map[string]string)
+	for _, rec := range d.session.GetByPrefix(prefix) {
+		out[rec.Key] = rec.Value
+	}
+	if d.transport == nil {
+		return out
+	}
+	peers := d.FindClosest(d.localID, KademliaAlpha*2)
+	for _, p := range peers {
+		resp, err := d.SendDirect(ctx, p.I2PAddress, DHTMessage{Type: "GET_PREFIX", Key: prefix})
+		if err == nil && resp != nil {
+			for _, rec := range resp.Records {
+				if rec != nil && strings.HasPrefix(rec.Key, prefix) && d.session.StoreRecord(rec) {
+					out[rec.Key] = rec.Value
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (d *KademliaDHT) HandleConnection(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	remoteKey := conn.RemoteAddr().String()
+	if !d.rateLimiter.Allow(remoteKey) {
+		return
+	}
+	var msg DHTMessage
+	if err := json.NewDecoder(io.LimitReader(conn, MaxMessageBytes)).Decode(&msg); err != nil {
+		return
+	}
+	if !d.rateLimiter.Allow(msg.Sender) {
+		return
+	}
+	if msg.Sender != "" {
+		d.AddPeer(msg.Sender)
+	}
+
+	var resp *DHTMessage
+	switch msg.Type {
+	case "PING":
+		resp = &DHTMessage{Type: "PONG", Sender: d.localAddr}
+	case "FIND_NODE":
+		var target [20]byte
+		if b, err := hex.DecodeString(msg.TargetID); err == nil && len(b) == 20 {
+			copy(target[:], b)
+		}
+		resp = &DHTMessage{Type: "NODES", Sender: d.localAddr, Peers: d.FindClosest(target, KademliaBucketSize)}
+	case "STORE":
+		ok := d.session.StoreRecord(msg.Record)
+		status := "REJECTED"
+		if ok {
+			status = "OK"
+		}
+		resp = &DHTMessage{Type: "STORE_ACK", Sender: d.localAddr, Payload: status}
+	case "GET":
+		rec, _ := d.session.GetRecord(msg.Key)
+		resp = &DHTMessage{Type: "GET_RESP", Sender: d.localAddr, Record: rec}
+	case "GET_PREFIX":
+		recs := d.session.GetByPrefix(msg.Key)
+		resp = &DHTMessage{Type: "GET_PREFIX_RESP", Sender: d.localAddr, Records: recs}
+	default:
+		d.handlersMu.RLock()
+		h, exists := d.handlers[msg.Type]
+		d.handlersMu.RUnlock()
+		if exists {
+			var err error
+			resp, err = h(msg)
+			if err != nil {
+				resp = &DHTMessage{Type: "ERROR", Sender: d.localAddr, Payload: err.Error()}
+			}
+		}
+	}
+	if resp != nil {
+		_ = json.NewEncoder(conn).Encode(resp)
+	}
+}
+
+func (d *KademliaDHT) Stop() {
+	d.stopOnce.Do(func() {
+		close(d.stopCh)
+	})
+	d.wg.Wait()
+}
+
+// ============================================================================
+// I2P NETWORK TRANSPORT (github.com/go-i2p/go-sam-go)
+// ============================================================================
+
+type I2PNetwork struct {
+	sam     *sam3.SAM
+	session *sam3.StreamSession
+	keys    i2pkeys.I2PKeys
+	mu      sync.Mutex
+	stopped bool
+	sem     chan struct{}
+}
+
+func NewI2PNetwork(samAddr, persistedKeysB64 string) (*I2PNetwork, error) {
+	sam, err := sam3.NewSAM(samAddr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to I2P SAM bridge at %s: %w", samAddr, err)
+	}
+	var keys i2pkeys.I2PKeys
+	if persistedKeysB64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(persistedKeysB64)
+		if err == nil {
+			if k, err := i2pkeys.LoadKeysIncompat(bytes.NewReader(decoded)); err == nil {
+				keys = k
+			}
+		}
+	}
+	if keys.Address == "" {
+		keys, err = sam.NewKeys()
+		if err != nil {
+			_ = sam.Close()
+			return nil, fmt.Errorf("failed to generate I2P keys: %w", err)
+		}
+	}
+	tunName := fmt.Sprintf("iz-%d", time.Now().UnixNano()%100000)
+	session, err := sam.NewStreamSession(tunName, keys, sam3.Options_Medium)
+	if err != nil {
+		_ = sam.Close()
+		return nil, fmt.Errorf("failed to create I2P stream session: %w", err)
+	}
+	return &I2PNetwork{
+		sam:     sam,
+		session: session,
+		keys:    keys,
+		sem:     make(chan struct{}, MaxConcurrentConns),
+	}, nil
+}
+
+func (i *I2PNetwork) LocalAddress() string {
+	return i.keys.Addr().Base32()
+}
+
+func (i *I2PNetwork) ExportKeysBase64() string {
+	var buf bytes.Buffer
+	if err := i2pkeys.StoreKeysIncompat(i.keys, &buf); err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func (i *I2PNetwork) DialPeer(ctx context.Context, b32Addr string) (net.Conn, error) {
+	addr, err := i2pkeys.Lookup(b32Addr)
+	if err != nil {
+		return nil, err
+	}
+	return i.session.DialI2P(addr)
+}
+
+func (i *I2PNetwork) StartListener(ctx context.Context, handler func(net.Conn)) error {
+	ln, err := i.session.Listen()
+	if err != nil {
+		return err
+	}
+	go func() {
+		<-ctx.Done()
+		_ = i.Close()
+		_ = ln.Close()
+	}()
+	backoff := 100 * time.Millisecond
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			i.mu.Lock()
+			stopped := i.stopped
+			i.mu.Unlock()
+			if stopped || ctx.Err() != nil {
+				return nil
+			}
+			log.Printf("I2P accept error: %v (backing off %s)", err, backoff)
+			time.Sleep(backoff)
+			if backoff < 5*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		backoff = 100 * time.Millisecond
+		select {
+		case i.sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-i.sem }()
+				handler(c)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+func (i *I2PNetwork) Close() error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.stopped {
+		return nil
+	}
+	i.stopped = true
+	if i.session != nil {
+		_ = i.session.Close()
+	}
+	if i.sam != nil {
+		return i.sam.Close()
+	}
+	return nil
+}
+
