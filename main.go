@@ -1666,5 +1666,453 @@ func (m *MoneroClient) Make2of3Multisig(ctx context.Context, walletName string, 
 		if err != nil {
 			return err
 		}
+
+        		addr = resp.Address
+		info = resp.MultisigInfo
+		return nil
+	})
+	return addr, info, err
+}
+
+func (m *MoneroClient) ExchangeMultisigKeys(ctx context.Context, walletName string, peerInfos []string) (string, string, error) {
+	var addr, info string
+	err := m.withVaultWallet(ctx, walletName, func() error {
+		resp, err := m.walletRPC.ExchangeMultisigKeys(ctx, &walletrpc.ExchangeMultisigKeysRequest{
+			MultisigInfo: peerInfos,
+			Password:     m.walletPass,
+		})
+		if err != nil {
+			return err
+		}
+		addr = resp.Address
+		info = resp.MultisigInfo
+		return nil
+	})
+	return addr, info, err
+}
+
+func (m *MoneroClient) GetVaultBalance(ctx context.Context, walletName string) (uint64, uint64, error) {
+	var total, unlocked uint64
+	err := m.withVaultWallet(ctx, walletName, func() error {
+		resp, err := m.walletRPC.GetBalance(ctx, &walletrpc.GetBalanceRequest{})
+		if err != nil {
+			return err
+		}
+		total = resp.Balance
+		unlocked = resp.UnlockedBalance
+		return nil
+	})
+	return total, unlocked, err
+}
+
+func (m *MoneroClient) VerifyPartyDeposit(ctx context.Context, walletName, txid, txKey, vaultAddr string, expectedMin uint64) (bool, error) {
+	var ok bool
+	err := m.withVaultWallet(ctx, walletName, func() error {
+		resp, err := m.walletRPC.CheckTxKey(ctx, &walletrpc.CheckTxKeyRequest{
+			Txid:    txid,
+			TxKey:   txKey,
+			Address: vaultAddr,
+		})
+		if err != nil {
+			return err
+		}
+		// Require at least 1 confirmation (reject 0-conf / mempool-only deposits)
+		ok = !resp.InPool && resp.Confirmations > 0 && resp.Received >= expectedMin
+		return nil
+	})
+	return ok, err
+}
+
+func (m *MoneroClient) CreateMultisigPayoutTx(ctx context.Context, walletName string, destinations []walletrpc.Destination) (string, error) {
+	var txHex string
+	err := m.withVaultWallet(ctx, walletName, func() error {
+		resp, err := m.walletRPC.Transfer(ctx, &walletrpc.TransferRequest{
+			Destinations: destinations,
+			GetTxHex:     true,
+		})
+		if err != nil {
+			return err
+		}
+		if resp.Fee > MaxAcceptableFeePiconero {
+			return fmt.Errorf("tx fee %d exceeds max acceptable %d", resp.Fee, MaxAcceptableFeePiconero)
+		}
+		if resp.MultisigTxset == "" {
+			return errors.New("empty multisig_txset from transfer")
+		}
+		txHex = resp.MultisigTxset
+		return nil
+	})
+	return txHex, err
+}
+
+func (m *MoneroClient) VerifyMultisigOutputs(ctx context.Context, walletName, multisigTxset string, expected map[string]uint64) error {
+	return m.withVaultWallet(ctx, walletName, func() error {
+		resp, err := m.walletRPC.DescribeTransfer(ctx, &walletrpc.DescribeTransferRequest{
+			MultisigTxset: multisigTxset,
+		})
+		if err != nil {
+			return err
+		}
+		if len(resp.Desc) == 0 {
+			return errors.New("empty transfer description")
+		}
+		actual := make(map[string]uint64)
+		for _, desc := range resp.Desc {
+			if desc.Fee > MaxAcceptableFeePiconero {
+				return fmt.Errorf("proposed fee %d exceeds maximum %d", desc.Fee, MaxAcceptableFeePiconero)
+			}
+			for _, rec := range desc.Recipients {
+				actual[rec.Address] += rec.Amount
+			}
+		}
+		// Reject any unexpected recipient addresses to prevent fund draining
+		for addr := range actual {
+			if _, ok := expected[addr]; !ok {
+				return fmt.Errorf("unauthorized recipient address in multisig tx: %s", addr)
+			}
+		}
+		for addr, amt := range expected {
+			if actual[addr] < amt {
+				return fmt.Errorf("recipient %s receives %d, expected at least %d", addr, actual[addr], amt)
+			}
+		}
+		return nil
+	})
+}
+
+func (m *MoneroClient) SignAndSubmitMultisig(ctx context.Context, walletName, multisigTxset string) (string, error) {
+	var txHash string
+	err := m.withVaultWallet(ctx, walletName, func() error {
+		signResp, err := m.walletRPC.SignMultisig(ctx, &walletrpc.SignMultisigRequest{
+			TxDataHex: multisigTxset,
+		})
+		if err != nil {
+			return err
+		}
+		subResp, err := m.walletRPC.SubmitMultisig(ctx, &walletrpc.SubmitMultisigRequest{
+			TxDataHex: signResp.TxDataHex,
+		})
+		if err != nil {
+			return err
+		}
+		if len(subResp.TxHashList) == 0 {
+			return errors.New("submit_multisig returned no tx hashes")
+		}
+		txHash = subResp.TxHashList[0]
+		return nil
+	})
+	return txHash, err
+}
+
+// =============================================================================
+// 8. ORACLE POOL, PAYOUT MATH & SETTLEMENT ENGINE
+// =============================================================================
+
+func ComputePayoutSplit(totalPool uint64) (winnerPayout, oracleFee uint64, err error) {
+	if totalPool <= EstimatedTxFeePiconero {
+		return 0, 0, errors.New("total pool too small to cover tx fee")
+	}
+	distributable := totalPool - EstimatedTxFeePiconero
+	oracleFee = (distributable * OracleFeePercent) / 100
+	winnerPayout = distributable - oracleFee
+	return winnerPayout, oracleFee, nil
+}
+
+func ComputeDrawRefund(makerWager, bettorWager uint64) (makerRefund, bettorRefund uint64, err error) {
+	halfFee := EstimatedTxFeePiconero / 2
+	if makerWager <= halfFee || bettorWager <= halfFee {
+		return 0, 0, errors.New("wagers too small to cover tx fee for draw refund")
+	}
+	return makerWager - halfFee, bettorWager - halfFee, nil
+}
+
+func ComputeScalarSplit(totalPool uint64, val, minVal, maxVal float64) (bettorPayout, makerPayout, oracleFee uint64, err error) {
+	if maxVal <= minVal {
+		return 0, 0, 0, errors.New("invalid scalar bounds")
+	}
+	winnerPool, oFee, err := ComputePayoutSplit(totalPool)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	ratio := (val - minVal) / (maxVal - minVal)
+	if ratio < 0 {
+		ratio = 0
+	} else if ratio > 1 {
+		ratio = 1
+	}
+	bettorPayout = uint64(math.Round(float64(winnerPool) * ratio))
+	if bettorPayout > winnerPool {
+		bettorPayout = winnerPool
+	}
+	makerPayout = winnerPool - bettorPayout
+	return bettorPayout, makerPayout, oFee, nil
+}
+
+type OracleSystem struct {
+	dht      *KademliaDHT
+	identity *PersistedIdentity
+}
+
+func NewOracleSystem(dht *KademliaDHT, id *PersistedIdentity) *OracleSystem {
+	return &OracleSystem{dht: dht, identity: id}
+}
+
+func (osys *OracleSystem) AnnounceAsOracle(ctx context.Context, stakeAmount uint64, stakeTxID, stakeProof string) error {
+	if stakeAmount < MinOracleStakePiconero {
+		return fmt.Errorf("oracle deposit must be at least %s", FormatXMR(MinOracleStakePiconero))
+	}
+	if len(strings.TrimSpace(stakeTxID)) < 64 {
+		return errors.New("valid 64-char stake txid required")
+	}
+	if strings.TrimSpace(stakeProof) == "" {
+		return errors.New("stake proof required")
+	}
+	osys.identity.mu.Lock()
+	osys.identity.IsOracle = true
+	osys.identity.OracleStake = stakeAmount
+	osys.identity.OracleStakeTxID = stakeTxID
+	osys.identity.OracleStakeProof = stakeProof
+	info := OraclePoolInfo{
+		PubKey:      osys.identity.PubKeyHex,
+		I2PAddress:  osys.identity.I2PAddress,
+		MoneroAddr:  osys.identity.MoneroPayoutAddr,
+		StakeAmount: stakeAmount,
+		StakeTxID:   stakeTxID,
+		StakeProof:  stakeProof,
+		Timestamp:   time.Now().Unix(),
+	}
+	osys.identity.mu.Unlock()
+
+	sig, err := signData(osys.identity.PrivKeyHex, info.CanonicalBytes())
+	if err != nil {
+		return err
+	}
+	info.Signature = sig
+	raw, _ := json.Marshal(info)
+	return osys.dht.StoreSigned(ctx, "oracle:"+info.PubKey, string(raw))
+}
+
+func (osys *OracleSystem) GetActiveOracles(ctx context.Context) []OraclePoolInfo {
+	vals := osys.dht.GetValuesWithPrefix(ctx, "oracle:")
+	cutoff := time.Now().Add(-24 * time.Hour).Unix()
+	var active []OraclePoolInfo
+
+	osys.identity.mu.RLock()
+	reps := osys.identity.OracleReputation
+	osys.identity.mu.RUnlock()
+
+	for _, v := range vals {
+		var o OraclePoolInfo
+		if err := json.Unmarshal([]byte(v), &o); err != nil {
+			continue
+		}
+		if o.StakeAmount < MinOracleStakePiconero || len(o.StakeTxID) < 64 || o.StakeProof == "" || o.Timestamp < cutoff {
+			continue
+		}
+		if rep, ok := reps[o.PubKey]; ok && rep.Slashed {
+			continue
+		}
+		if !verifySignature(o.PubKey, o.CanonicalBytes(), o.Signature) {
+			continue
+		}
+		active = append(active, o)
+	}
+	return active
+}
+
+func (osys *OracleSystem) SelectOracles(marketID string, pool []OraclePoolInfo, count int) []OraclePoolInfo {
+	type scored struct {
+		info  OraclePoolInfo
+		score string
+	}
+	var list []scored
+	for _, o := range pool {
+		list = append(list, scored{
+			info:  o,
+			score: sha256Hash(marketID + "|" + o.PubKey + "|" + o.StakeTxID),
+		})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].score < list[j].score
+	})
+	if len(list) > count {
+		list = list[:count]
+	}
+	out := make([]OraclePoolInfo, len(list))
+	for i := range list {
+		out[i] = list[i].info
+	}
+	return out
+}
+
+func (osys *OracleSystem) UpdateOracleReputation(oraclePub string, accurate bool, slash bool) {
+	osys.identity.mu.Lock()
+	defer osys.identity.mu.Unlock()
+	rep, ok := osys.identity.OracleReputation[oraclePub]
+	if !ok {
+		rep = &OracleRep{PubKey: oraclePub}
+		osys.identity.OracleReputation[oraclePub] = rep
+	}
+	if accurate {
+		rep.AccurateVotes++
+	} else {
+		rep.MissedRounds++
+	}
+	if slash {
+		rep.Slashed = true
+	}
+}
+
+type SettlementEngine struct {
+	dht      *KademliaDHT
+	monero   *MoneroClient
+	identity *PersistedIdentity
+	nonces   *NonceTracker
+	dataDir  string
+	password string
+}
+
+func NewSettlementEngine(dht *KademliaDHT, monero *MoneroClient, id *PersistedIdentity, dataDir, password string) *SettlementEngine {
+	return &SettlementEngine{
+		dht:      dht,
+		monero:   monero,
+		identity: id,
+		nonces:   NewNonceTracker(),
+		dataDir:  dataDir,
+		password: password,
+	}
+}
+
+func (s *SettlementEngine) RegisterHandlers() {
+	s.dht.RegisterHandler(MSG_SETTLE_HAPPY, s.handleHappyPathIncoming)
+	s.dht.RegisterHandler(MSG_FALLBACK_SIGN, s.handleFallbackSignRequest)
+	s.dht.RegisterHandler(MSG_REFUND_REQ, s.handleRefundRequest)
+	s.dht.RegisterHandler(MSG_VAULT_INIT, s.handleVaultInit)
+	s.dht.RegisterHandler(MSG_VAULT_MSIG_ROUND, s.handleVaultMultisigRound)
+	s.dht.RegisterHandler(MSG_VAULT_FUND_NOTIFY, s.handleVaultFundingNotify)
+}
+
+func (s *SettlementEngine) HasActiveDispute(ctx context.Context, marketID string) bool {
+	vals := s.dht.GetValuesWithPrefix(ctx, "dispute:"+marketID+":")
+	for _, v := range vals {
+		var d DisputeProof
+		if err := json.Unmarshal([]byte(v), &d); err == nil {
+			if verifySignature(d.ChallengerPub, d.CanonicalBytes(), d.Signature) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *SettlementEngine) verifyResolutionProof(market *Market, proof *ResolutionProof) error {
+	if proof == nil || market == nil {
+		return errors.New("missing market or resolution proof")
+	}
+	if len(market.SelectedOracles) == 0 {
+		return errors.New("market has no selected oracles")
+	}
+	allowed := make(map[string]bool, len(market.SelectedOracles))
+	for _, pub := range market.SelectedOracles {
+		allowed[pub] = true
+	}
+
+	seen := make(map[string]bool)
+	validCount := 0
+	for _, v := range proof.Votes {
+		if v.MarketID != market.MarketID {
+			continue
+		}
+		if !allowed[v.OraclePub] {
+			continue
+		}
+		if seen[v.OraclePub] {
+			continue
+		}
+		if !strings.EqualFold(v.Outcome, proof.WinningOutcome) {
+			continue
+		}
+		if market.MarketType == "scalar" {
+			if math.Abs(v.ScalarValue-proof.ScalarResult) > 1e-6 {
+				continue
+			}
+		}
+		if !verifySignature(v.OraclePub, v.CanonicalBytes(), v.Signature) {
+			continue
+		}
+		seen[v.OraclePub] = true
+		validCount++
+	}
+	if validCount < OracleQuorum {
+		return fmt.Errorf("insufficient oracle quorum: %d/%d", validCount, OracleQuorum)
+	}
+	return nil
+}
+
+func (s *SettlementEngine) resolveExpectedPayout(ctx context.Context, vault *MultisigVault, market *Market, proof *ResolutionProof) (map[string]uint64, error) {
+	if s.HasActiveDispute(ctx, market.MarketID) {
+		return nil, errors.New("market has an active dispute")
+	}
+	height, err := s.monero.GetBlockHeight(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("cannot verify dispute deadline: %w", err)
+	}
+	if height < proof.DisputeDeadline {
+		return nil, fmt.Errorf("dispute window active until block %d (current %d)", proof.DisputeDeadline, height)
+	}
+
+	totalPool := vault.MakerWagerPiconero + vault.BettorWagerPiconero
+	expected := make(map[string]uint64)
+
+	// Draw / Cancel / Invalid or same choice by Maker & Bettor in Binary/Categorical markets -> refund both
+	isDrawOutcome := strings.EqualFold(proof.WinningOutcome, "DRAW") ||
+		strings.EqualFold(proof.WinningOutcome, "CANCEL") ||
+		strings.EqualFold(proof.WinningOutcome, "INVALID")
+	isSameChoiceDraw := (market.MarketType == "binary" || market.MarketType == "categorical") &&
+		vault.MakerChoice != "" &&
+		strings.EqualFold(vault.MakerChoice, vault.BettorChoice)
+
+	if isDrawOutcome || isSameChoiceDraw {
+		makerRef, bettorRef, err := ComputeDrawRefund(vault.MakerWagerPiconero, vault.BettorWagerPiconero)
+		if err != nil {
+			return nil, err
+		}
+		if vault.MakerMoneroAddr == vault.BettorMoneroAddr {
+			expected[vault.MakerMoneroAddr] = makerRef + bettorRef
+		} else {
+			expected[vault.MakerMoneroAddr] = makerRef
+			expected[vault.BettorMoneroAddr] = bettorRef
+		}
+		return expected, nil
+	}
+
+	if market.MarketType == "scalar" {
+		bettorAmt, makerAmt, oracleFee, err := ComputeScalarSplit(totalPool, proof.ScalarResult, market.ScalarMin, market.ScalarMax)
+		if err != nil {
+			return nil, err
+		}
+		if bettorAmt > 0 {
+			expected[vault.BettorMoneroAddr] += bettorAmt
+		}
+		if makerAmt > 0 {
+			expected[vault.MakerMoneroAddr] += makerAmt
+		}
+		if oracleFee > 0 && vault.OracleMoneroAddr != "" {
+			expected[vault.OracleMoneroAddr] += oracleFee
+		}
+		return expected, nil
+	}
+
+	winnerAmt, oracleFee, err := ComputePayoutSplit(totalPool)
+	if err != nil {
+		return nil, err
+	}
+	var winnerAddr string
+	if strings.EqualFold(proof.WinningOutcome, vault.BettorChoice) {
+		winnerAddr = vault.BettorMoneroAddr
+	} else if strings.EqualFold(proof.WinningOutcome, vault.MakerChoice) {
+		winnerAddr = vault.MakerMoneroAddr
+	} else {
+		// Unmatched outcome defaults to draw refund rather than awarding Maker
+		makerRef, bettorRef, err := ComputeDrawRefund(vault.MakerWagerPiconero, vault.BettorWagerPiconero)
 		
-	
