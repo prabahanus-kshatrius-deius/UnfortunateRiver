@@ -1171,4 +1171,500 @@ func (d *KademliaDHT) AllPeers() []PeerInfo {
 }
 
 func (d *KademliaDHT) Bootstrap(ctx context.Context, peerAddrs []string) {
+	for _, addr := range deduplicateStrings(peerAddrs) {
+		if !isValidI2PAddress(addr) || addr == d.selfAddr {
+			continue
+		}
+		peer := PeerInfo{
+			ID:         sha256HashToID(addr),
+			I2PAddress: addr,
+			LastSeen:   time.Now().Unix(),
+		}
+		d.AddPeer(peer)
+		_, _ = d.SendDirect(ctx, addr, DHTMessage{
+			Type:   "PING",
+			Sender: PeerInfo{ID: d.selfID, I2PAddress: d.selfAddr, LastSeen: time.Now().Unix()},
+		})
+	}
+}
+
+func (d *KademliaDHT) SendDirect(ctx context.Context, addr string, msg DHTMessage) (*DHTMessage, error) {
+	if d.transport == nil {
+		return nil, errors.New("offline mode: no I2P transport")
+	}
+	conn, err := d.transport.DialPeer(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > MaxMessageBytes {
+		return nil, errors.New("message exceeds MaxMessageBytes")
+	}
+	if _, err := conn.Write(append(raw, '\n')); err != nil {
+		return nil, err
+	}
+
+	reader := bufio.NewReader(io.LimitReader(conn, int64(MaxMessageBytes)))
+	line, err := reader.ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(line)) == 0 {
+		return nil, nil
+	}
+	var resp DHTMessage
+	if err := json.Unmarshal(line, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (d *KademliaDHT) iterativeLookup(ctx context.Context, targetID [20]byte) []PeerInfo {
+	shortlist := d.AllPeers()
+	seen := make(map[string]bool)
+	var unique []PeerInfo
+	for _, p := range shortlist {
+		if !seen[p.I2PAddress] {
+			seen[p.I2PAddress] = true
+			unique = append(unique, p)
+		}
+	}
+	shortlist = unique
+
+	for round := 0; round < 3; round++ {
+		if len(shortlist) == 0 {
+			break
+		}
+		limit := KademliaAlpha
+		if len(shortlist) < limit {
+			limit = len(shortlist)
+		}
+		for i := 0; i < limit; i++ {
+			p := shortlist[i]
+			resp, err := d.SendDirect(ctx, p.I2PAddress, DHTMessage{
+				Type:   "FIND_NODE",
+				Sender: PeerInfo{ID: d.selfID, I2PAddress: d.selfAddr, LastSeen: time.Now().Unix()},
+				Target: hex.EncodeToString(targetID[:]),
+			})
+			if err == nil && resp != nil {
+				for _, np := range resp.Peers {
+					if !seen[np.I2PAddress] && isValidI2PAddress(np.I2PAddress) {
+						seen[np.I2PAddress] = true
+						d.AddPeer(np)
+						shortlist = append(shortlist, np)
+					}
+				}
+			}
+		}
+	}
+	return shortlist
+}
+
+func (d *KademliaDHT) StoreSigned(ctx context.Context, key, value string) error {
+	rec := DHTRecord{
+		Key:       key,
+		Value:     value,
+		OwnerPub:  d.pubKeyHex,
+		Version:   time.Now().UnixNano(),
+		ExpiresAt: time.Now().Add(DHTRecordTTL),
+	}
+	sig, err := signData(d.privHex, rec.CanonicalBytes())
+	if err != nil {
+		return err
+	}
+	rec.Signature = sig
+	if err := d.session.StoreRecord(rec); err != nil {
+		return err
+	}
+
+	peers := d.iterativeLookup(ctx, sha256HashToID(key))
+	if len(peers) > 6 {
+		peers = peers[:6]
+	}
+	for _, p := range peers {
+		_, _ = d.SendDirect(ctx, p.I2PAddress, DHTMessage{
+			Type:   "STORE",
+			Sender: PeerInfo{ID: d.selfID, I2PAddress: d.selfAddr, LastSeen: time.Now().Unix()},
+			Record: &rec,
+		})
+	}
+	return nil
+}
+
+func (d *KademliaDHT) GetValue(ctx context.Context, key string) (string, bool) {
+	best, hasLocal := d.session.GetRecord(key)
+	peers := d.iterativeLookup(ctx, sha256HashToID(key))
+	if len(peers) > 6 {
+		peers = peers[:6]
+	}
+	for _, p := range peers {
+		resp, err := d.SendDirect(ctx, p.I2PAddress, DHTMessage{
+			Type:   "GET",
+			Sender: PeerInfo{ID: d.selfID, I2PAddress: d.selfAddr, LastSeen: time.Now().Unix()},
+			Target: key,
+		})
+		if err == nil && resp != nil && resp.Record != nil && resp.Record.IsValid() {
+			if !hasLocal || resp.Record.Version > best.Version {
+				best = *resp.Record
+				hasLocal = true
+				_ = d.session.StoreRecord(best)
+			}
+		}
+	}
+	if !hasLocal {
+		return "", false
+	}
+	return best.Value, true
+}
+
+func (d *KademliaDHT) GetValuesWithPrefix(ctx context.Context, prefix string) []string {
+	merged := make(map[string]DHTRecord)
+	for _, r := range d.session.GetWithPrefix(prefix) {
+		merged[r.Key] = r
+	}
+	peers := d.AllPeers()
+	if len(peers) > 6 {
+		peers = peers[:6]
+	}
+	for _, p := range peers {
+		resp, err := d.SendDirect(ctx, p.I2PAddress, DHTMessage{
+			Type:   "GET_PREFIX",
+			Sender: PeerInfo{ID: d.selfID, I2PAddress: d.selfAddr, LastSeen: time.Now().Unix()},
+			Target: prefix,
+		})
+		if err == nil && resp != nil {
+			for _, r := range resp.Recs {
+				if r.IsValid() {
+					if cur, ok := merged[r.Key]; !ok || r.Version > cur.Version {
+						merged[r.Key] = r
+						_ = d.session.StoreRecord(r)
+					}
+				}
+			}
+		}
+	}
+	var vals []string
+	for _, r := range merged {
+		vals = append(vals, r.Value)
+	}
+	return vals
+}
+
+func (d *KademliaDHT) HandleConnection(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	reader := bufio.NewReader(io.LimitReader(conn, int64(MaxMessageBytes)))
+	line, err := reader.ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return
+	}
+	var msg DHTMessage
+	if err := json.Unmarshal(line, &msg); err != nil {
+		return
+	}
+	peerKey := msg.Sender.I2PAddress
+	if peerKey == "" {
+		peerKey = conn.RemoteAddr().String()
+	}
+	if !d.limiter.Allow(peerKey) {
+		return
+	}
+	// Only add sender to routing table if ID matches sha256HashToID(I2PAddress)
+	if isValidI2PAddress(msg.Sender.I2PAddress) && msg.Sender.ID == sha256HashToID(msg.Sender.I2PAddress) {
+		d.AddPeer(msg.Sender)
+	}
+
+	var resp DHTMessage
+	resp.Sender = PeerInfo{ID: d.selfID, I2PAddress: d.selfAddr, LastSeen: time.Now().Unix()}
+	switch msg.Type {
+	case "PING":
+		resp.Type = "PONG"
+	case "FIND_NODE":
+		resp.Type = "NODES"
+		resp.Peers = d.AllPeers()
+	case "STORE":
+		resp.Type = "STORE_ACK"
+		if msg.Record != nil {
+			_ = d.session.StoreRecord(*msg.Record)
+		}
+	case "GET":
+		resp.Type = "VALUE"
+		if rec, ok := d.session.GetRecord(msg.Target); ok {
+			resp.Record = &rec
+		}
+	case "GET_PREFIX":
+		resp.Type = "VALUES"
+		resp.Recs = d.session.GetWithPrefix(msg.Target)
+	default:
+		d.mu.RLock()
+		h, ok := d.handlers[msg.Type]
+		d.mu.RUnlock()
+		if ok {
+			resp.Type = msg.Type + "_ACK"
+			resp.Custom = h(msg.Sender, msg.Custom)
+		} else {
+			resp.Type = "ERROR"
+		}
+	}
+	raw, _ := json.Marshal(resp)
+	_, _ = conn.Write(append(raw, '\n'))
+}
+
+// =============================================================================
+// 6. I2P NETWORK TRANSPORT (go-sam-go)
+// =============================================================================
+
+type I2PNetwork struct {
+	sam      *sam3.SAM
+	keys     i2pkeys.I2PKeys
+	session  *sam3.StreamSession
+	listener *sam3.StreamListener
+	myAddr   string
+}
+
+func NewI2PNetwork(samAddr, persistedKeysB64 string) (*I2PNetwork, error) {
+	sam, err := sam3.NewSAM(samAddr)
+	if err != nil {
+		return nil, fmt.Errorf("SAM connect failed: %w", err)
+	}
+
+	var keys i2pkeys.I2PKeys
+	if strings.TrimSpace(persistedKeysB64) != "" {
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(persistedKeysB64))
+		if err != nil {
+			sam.Close()
+			return nil, fmt.Errorf("decode persisted I2P keys: %w", err)
+		}
+		keys, err = i2pkeys.LoadKeysIncompat(bytes.NewReader(raw))
+		if err != nil {
+			sam.Close()
+			return nil, fmt.Errorf("parse persisted I2P keys: %w", err)
+		}
+	} else {
+		keys, err = sam.NewKeys()
+		if err != nil {
+			sam.Close()
+			return nil, fmt.Errorf("generate I2P keys: %w", err)
+		}
+	}
+
+	tunnelName := fmt.Sprintf("ur-%d", time.Now().UnixNano()%100000)
+	session, err := sam.NewStreamSession(tunnelName, keys, sam3.Options_Medium)
+	if err != nil {
+		sam.Close()
+		return nil, fmt.Errorf("SAM stream session failed: %w", err)
+	}
+
+	return &I2PNetwork{
+		sam:     sam,
+		keys:    keys,
+		session: session,
+		myAddr:  keys.Addr().Base32(),
+	}, nil
+}
+
+func (n *I2PNetwork) MyAddress() string {
+	return n.myAddr
+}
+
+func (n *I2PNetwork) ExportKeysBase64() (string, error) {
+	var buf bytes.Buffer
+	if err := i2pkeys.StoreKeysIncompat(n.keys, &buf); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+}
+
+func (n *I2PNetwork) DialPeer(ctx context.Context, b32Addr string) (net.Conn, error) {
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan dialResult, 1)
+	go func() {
+		dest, err := n.sam.Lookup(b32Addr)
+		if err != nil {
+			ch <- dialResult{err: err}
+			return
+		}
+		conn, err := n.session.DialI2P(dest)
+		ch <- dialResult{conn: conn, err: err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		return res.conn, res.err
+	}
+}
+
+func (n *I2PNetwork) StartListener(ctx context.Context, handler func(net.Conn)) error {
+	ln, err := n.session.Listen()
+	if err != nil {
+		return err
+	}
+	n.listener = ln
+	sem := make(chan struct{}, MaxConcurrentConns)
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	backoff := 100 * time.Millisecond
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			time.Sleep(backoff)
+			if backoff < 5*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		backoff = 100 * time.Millisecond
+		sem <- struct{}{}
+		go func(c net.Conn) {
+			defer func() { <-sem }()
+			handler(c)
+		}(conn)
+	}
+}
+
+func (n *I2PNetwork) Close() error {
+	if n.listener != nil {
+		_ = n.listener.Close()
+	}
+	if n.session != nil {
+		_ = n.session.Close()
+	}
+	if n.sam != nil {
+		return n.sam.Close()
+	}
+	return nil
+}
+
+// =============================================================================
+// 7. MONERO PER-VAULT 2-OF-3 MULTISIG CLIENT
+// =============================================================================
+
+type MoneroClient struct {
+	mu           sync.Mutex
+	walletRPC    *walletrpc.Client
+	daemonClient *http.Client
+	daemonURL    string
+	walletPass   string
+}
+
+func NewMoneroClient(walletURL, daemonURL, rpcUser, rpcPass, walletPass string) *MoneroClient {
+	walletHTTP := &http.Client{Timeout: MoneroRPCTimeout}
+	if rpcUser != "" || rpcPass != "" {
+		walletHTTP.Transport = &digest.Transport{
+			Username: rpcUser,
+			Password: rpcPass,
+		}
+	}
+	daemonHTTP := &http.Client{Timeout: MoneroRPCTimeout}
+	return &MoneroClient{
+		walletRPC: walletrpc.New(walletrpc.Config{
+			Address: walletURL,
+			Client:  walletHTTP,
+		}),
+		daemonClient: daemonHTTP,
+		daemonURL:    daemonURL,
+		walletPass:   walletPass,
+	}
+}
+
+func (m *MoneroClient) GetBlockHeight(ctx context.Context) (uint64, error) {
+	reqBody := []byte(`{"jsonrpc":"2.0","id":"0","method":"get_info"}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.daemonURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := m.daemonClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	var parsed struct {
+		Result struct {
+			Height uint64 `json:"height"`
+		} `json:"result"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return 0, err
+	}
+	if parsed.Error != nil {
+		return 0, errors.New(parsed.Error.Message)
+	}
+	return parsed.Result.Height, nil
+}
+
+func (m *MoneroClient) withVaultWallet(ctx context.Context, walletName string, fn func() error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	_ = m.walletRPC.CloseWallet(ctx)
+	err := m.walletRPC.OpenWallet(ctx, &walletrpc.OpenWalletRequest{
+		Filename: walletName,
+		Password: m.walletPass,
+	})
+	if err != nil {
+		errLower := strings.ToLower(err.Error())
+		if strings.Contains(errLower, "failed to open wallet") || strings.Contains(errLower, "does not exist") || strings.Contains(errLower, "file not found") {
+			if cErr := m.walletRPC.CreateWallet(ctx, &walletrpc.CreateWalletRequest{
+				Filename: walletName,
+				Password: m.walletPass,
+				Language: "English",
+			}); cErr != nil {
+				return fmt.Errorf("open wallet (%v) and create wallet failed: %w", err, cErr)
+			}
+		} else {
+			return fmt.Errorf("open wallet failed: %w", err)
+		}
+	}
+	defer func() { _ = m.walletRPC.CloseWallet(ctx) }()
+	return fn()
+}
+
+func (m *MoneroClient) PrepareMultisig(ctx context.Context, walletName string) (string, error) {
+	var info string
+	err := m.withVaultWallet(ctx, walletName, func() error {
+		resp, err := m.walletRPC.PrepareMultisig(ctx)
+		if err != nil {
+			return err
+		}
+		info = resp.MultisigInfo
+		return nil
+	})
+	return info, err
+}
+
+func (m *MoneroClient) Make2of3Multisig(ctx context.Context, walletName string, peerInfos []string) (string, string, error) {
+	var addr, info string
+	err := m.withVaultWallet(ctx, walletName, func() error {
+		resp, err := m.walletRPC.MakeMultisig(ctx, &walletrpc.MakeMultisigRequest{
+			MultisigInfo: peerInfos,
+			Threshold:    uint64(MultisigThreshold),
+			Password:     m.walletPass,
+		})
+		if err != nil {
+			return err
+		}
+		
 	
