@@ -2115,4 +2115,512 @@ func (s *SettlementEngine) resolveExpectedPayout(ctx context.Context, vault *Mul
 	} else {
 		// Unmatched outcome defaults to draw refund rather than awarding Maker
 		makerRef, bettorRef, err := ComputeDrawRefund(vault.MakerWagerPiconero, vault.BettorWagerPiconero)
-		
+
+				if err != nil {
+			return nil, err
+		}
+		expected[vault.MakerMoneroAddr] += makerRef
+		expected[vault.BettorMoneroAddr] += bettorRef
+		return expected, nil
+	}
+
+	expected[winnerAddr] += winnerAmt
+	if oracleFee > 0 && vault.OracleMoneroAddr != "" {
+		expected[vault.OracleMoneroAddr] += oracleFee
+	}
+	return expected, nil
+}
+
+func (s *SettlementEngine) isVaultParticipant(vault *MultisigVault, pubKey string) bool {
+	return pubKey != "" && (pubKey == vault.MakerPubKey || pubKey == vault.BettorPubKey || pubKey == vault.OraclePubKey)
+}
+
+func (s *SettlementEngine) InitiateHappyPathSettlement(ctx context.Context, vaultID string, proof *ResolutionProof) (string, error) {
+	s.identity.mu.RLock()
+	vault, vOk := s.identity.Vaults[vaultID]
+	var market *Market
+	var mOk bool
+	if vOk {
+		market, mOk = s.identity.ActiveMarkets[vault.MarketID]
+	}
+	s.identity.mu.RUnlock()
+
+	if !vOk || !mOk {
+		return "", errors.New("vault or market not found")
+	}
+	if vault.Status == "SETTLED" || vault.Status == "REFUNDED" {
+		return "", errors.New("vault already finalized")
+	}
+	if err := s.verifyResolutionProof(market, proof); err != nil {
+		return "", err
+	}
+	expected, err := s.resolveExpectedPayout(ctx, vault, market, proof)
+	if err != nil {
+		return "", err
+	}
+	var dests []walletrpc.Destination
+	for addr, amt := range expected {
+		dests = append(dests, walletrpc.Destination{Address: addr, Amount: amt})
+	}
+	txHex, err := s.monero.CreateMultisigPayoutTx(ctx, vault.WalletName, dests)
+	if err != nil {
+		return "", err
+	}
+
+	pkg := PayoutPackage{
+		VaultID:      vault.VaultID,
+		MarketID:     vault.MarketID,
+		MultisigTx:   txHex,
+		Proof:        proof,
+		SenderPubKey: s.identity.PubKeyHex,
+		Nonce:        randomNonce(),
+		Timestamp:    time.Now().Unix(),
+	}
+	sig, err := signData(s.identity.PrivKeyHex, pkg.CanonicalBytes())
+	if err != nil {
+		return "", err
+	}
+	pkg.Signature = sig
+	raw, _ := json.Marshal(pkg)
+
+	targetI2P := vault.BettorI2P
+	if s.identity.PubKeyHex == vault.BettorPubKey {
+		targetI2P = vault.MakerI2P
+	}
+	resp, err := s.dht.SendDirect(ctx, targetI2P, DHTMessage{
+		Type:   MSG_SETTLE_HAPPY,
+		Sender: PeerInfo{ID: s.dht.selfID, I2PAddress: s.dht.selfAddr, LastSeen: time.Now().Unix()},
+		Custom: string(raw),
+	})
+	if err != nil {
+		return "", err
+	}
+	if resp == nil || !strings.HasPrefix(resp.Custom, "OK:") {
+		msg := "empty response"
+		if resp != nil {
+			msg = resp.Custom
+		}
+		return "", fmt.Errorf("counterparty rejected settlement: %s", msg)
+	}
+	txHash := strings.TrimPrefix(resp.Custom, "OK:")
+
+	s.identity.mu.Lock()
+	vault.Status = "SETTLED"
+	vault.PayoutTxID = txHash
+	s.identity.mu.Unlock()
+	_ = SaveIdentity(s.dataDir, s.identity, s.password)
+	return txHash, nil
+}
+
+func (s *SettlementEngine) handleHappyPathIncoming(sender PeerInfo, raw string) string {
+	var pkg PayoutPackage
+	if err := json.Unmarshal([]byte(raw), &pkg); err != nil {
+		return "ERR:bad_json"
+	}
+	if !s.nonces.CheckAndMark(pkg.Nonce, pkg.Timestamp) {
+		return "ERR:replay_or_expired"
+	}
+	if !verifySignature(pkg.SenderPubKey, pkg.CanonicalBytes(), pkg.Signature) {
+		return "ERR:bad_sig"
+	}
+
+	s.identity.mu.RLock()
+	vault, vOk := s.identity.Vaults[pkg.VaultID]
+	market, mOk := s.identity.ActiveMarkets[pkg.MarketID]
+	s.identity.mu.RUnlock()
+	if !vOk || !mOk {
+		return "ERR:unknown_vault_or_market"
+	}
+	if !s.isVaultParticipant(vault, pkg.SenderPubKey) {
+		return "ERR:unauthorized_sender"
+	}
+	if vault.Status == "SETTLED" || vault.Status == "REFUNDED" {
+		return "ERR:already_finalized"
+	}
+	if err := s.verifyResolutionProof(market, pkg.Proof); err != nil {
+		return "ERR:" + err.Error()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), MoneroRPCTimeout)
+	defer cancel()
+
+	expected, err := s.resolveExpectedPayout(ctx, vault, market, pkg.Proof)
+	if err != nil {
+		return "ERR:" + err.Error()
+	}
+	if err := s.monero.VerifyMultisigOutputs(ctx, vault.WalletName, pkg.MultisigTx, expected); err != nil {
+		return "ERR:" + err.Error()
+	}
+	txHash, err := s.monero.SignAndSubmitMultisig(ctx, vault.WalletName, pkg.MultisigTx)
+	if err != nil {
+		return "ERR:" + err.Error()
+	}
+
+	s.identity.mu.Lock()
+	vault.Status = "SETTLED"
+	vault.PayoutTxID = txHash
+	s.identity.mu.Unlock()
+	_ = SaveIdentity(s.dataDir, s.identity, s.password)
+	return "OK:" + txHash
+}
+
+func (s *SettlementEngine) handleFallbackSignRequest(sender PeerInfo, raw string) string {
+	var pkg PayoutPackage
+	if err := json.Unmarshal([]byte(raw), &pkg); err != nil {
+		return "ERR:bad_json"
+	}
+	if !s.nonces.CheckAndMark(pkg.Nonce, pkg.Timestamp) {
+		return "ERR:replay_or_expired"
+	}
+	if !verifySignature(pkg.SenderPubKey, pkg.CanonicalBytes(), pkg.Signature) {
+		return "ERR:bad_sig"
+	}
+
+	s.identity.mu.RLock()
+	vault, vOk := s.identity.Vaults[pkg.VaultID]
+	market, mOk := s.identity.ActiveMarkets[pkg.MarketID]
+	s.identity.mu.RUnlock()
+	if !vOk || !mOk {
+		return "ERR:unknown_vault"
+	}
+	if !s.isVaultParticipant(vault, pkg.SenderPubKey) {
+		return "ERR:unauthorized_sender"
+	}
+	if vault.Status == "SETTLED" || vault.Status == "REFUNDED" {
+		return "ERR:already_finalized"
+	}
+	if err := s.verifyResolutionProof(market, pkg.Proof); err != nil {
+		return "ERR:" + err.Error()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), MoneroRPCTimeout)
+	defer cancel()
+	expected, err := s.resolveExpectedPayout(ctx, vault, market, pkg.Proof)
+	if err != nil {
+		return "ERR:" + err.Error()
+	}
+	if err := s.monero.VerifyMultisigOutputs(ctx, vault.WalletName, pkg.MultisigTx, expected); err != nil {
+		return "ERR:" + err.Error()
+	}
+	txHash, err := s.monero.SignAndSubmitMultisig(ctx, vault.WalletName, pkg.MultisigTx)
+	if err != nil {
+		return "ERR:" + err.Error()
+	}
+
+	s.identity.mu.Lock()
+	vault.Status = "SETTLED"
+	vault.PayoutTxID = txHash
+	s.identity.mu.Unlock()
+	_ = SaveIdentity(s.dataDir, s.identity, s.password)
+	return "OK:" + txHash
+}
+
+func (s *SettlementEngine) handleRefundRequest(sender PeerInfo, raw string) string {
+	var pkg PayoutPackage
+	if err := json.Unmarshal([]byte(raw), &pkg); err != nil {
+		return "ERR:bad_json"
+	}
+	if !s.nonces.CheckAndMark(pkg.Nonce, pkg.Timestamp) {
+		return "ERR:replay_or_expired"
+	}
+	if !verifySignature(pkg.SenderPubKey, pkg.CanonicalBytes(), pkg.Signature) {
+		return "ERR:bad_sig"
+	}
+
+	s.identity.mu.RLock()
+	vault, vOk := s.identity.Vaults[pkg.VaultID]
+	s.identity.mu.RUnlock()
+	if !vOk {
+		return "ERR:unknown_vault"
+	}
+	if !s.isVaultParticipant(vault, pkg.SenderPubKey) {
+		return "ERR:unauthorized_sender"
+	}
+	if vault.Status == "SETTLED" || vault.Status == "REFUNDED" {
+		return "ERR:already_finalized"
+	}
+	if time.Now().Unix() < vault.FundingDeadline {
+		return "ERR:funding_window_not_expired"
+	}
+
+	expected := make(map[string]uint64)
+	if vault.MakerFunded && !vault.BettorFunded {
+		if vault.MakerWagerPiconero <= EstimatedTxFeePiconero {
+			return "ERR:wager_too_small"
+		}
+		expected[vault.MakerMoneroAddr] = vault.MakerWagerPiconero - EstimatedTxFeePiconero
+	} else if vault.BettorFunded && !vault.MakerFunded {
+		if vault.BettorWagerPiconero <= EstimatedTxFeePiconero {
+			return "ERR:wager_too_small"
+		}
+		expected[vault.BettorMoneroAddr] = vault.BettorWagerPiconero - EstimatedTxFeePiconero
+	} else {
+		return "ERR:not_single_sided_funding"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), MoneroRPCTimeout)
+	defer cancel()
+	if err := s.monero.VerifyMultisigOutputs(ctx, vault.WalletName, pkg.MultisigTx, expected); err != nil {
+		return "ERR:" + err.Error()
+	}
+	txHash, err := s.monero.SignAndSubmitMultisig(ctx, vault.WalletName, pkg.MultisigTx)
+	if err != nil {
+		return "ERR:" + err.Error()
+	}
+
+	s.identity.mu.Lock()
+	vault.Status = "REFUNDED"
+	vault.PayoutTxID = txHash
+	s.identity.mu.Unlock()
+	_ = SaveIdentity(s.dataDir, s.identity, s.password)
+	return "OK:" + txHash
+}
+
+func (s *SettlementEngine) handleVaultInit(sender PeerInfo, raw string) string {
+	var pkg VaultInitPackage
+	if err := json.Unmarshal([]byte(raw), &pkg); err != nil {
+		return "ERR:bad_json"
+	}
+	if !s.nonces.CheckAndMark(pkg.Nonce, pkg.Timestamp) {
+		return "ERR:replay_or_expired"
+	}
+	if !verifySignature(pkg.Vault.BettorPubKey, pkg.CanonicalBytes(), pkg.Signature) {
+		return "ERR:bad_sig"
+	}
+	if !isValidVaultID(pkg.Vault.VaultID) {
+		return "ERR:invalid_vault_id"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), MoneroRPCTimeout)
+	defer cancel()
+	prepInfo, err := s.monero.PrepareMultisig(ctx, pkg.Vault.WalletName)
+	if err != nil {
+		return "ERR:" + err.Error()
+	}
+
+	v := pkg.Vault
+	if v.PeerRoundInfos == nil {
+		v.PeerRoundInfos = make(map[string]string)
+	}
+	v.LocalPrepareInfo = prepInfo
+	v.Status = "KEY_EXCHANGE"
+
+	s.identity.mu.Lock()
+	s.identity.Vaults[v.VaultID] = &v
+	s.identity.mu.Unlock()
+	_ = SaveIdentity(s.dataDir, s.identity, s.password)
+	return "OK:" + prepInfo
+}
+
+func (s *SettlementEngine) handleVaultMultisigRound(sender PeerInfo, raw string) string {
+	var msg VaultMultisigMsg
+	if err := json.Unmarshal([]byte(raw), &msg); err != nil {
+		return "ERR:bad_json"
+	}
+	if !s.nonces.CheckAndMark(msg.Nonce, msg.Timestamp) {
+		return "ERR:replay_or_expired"
+	}
+	if !verifySignature(msg.SenderPubKey, msg.CanonicalBytes(), msg.Signature) {
+		return "ERR:bad_sig"
+	}
+
+	s.identity.mu.Lock()
+	vault, ok := s.identity.Vaults[msg.VaultID]
+	if !ok {
+		s.identity.mu.Unlock()
+		return "ERR:unknown_vault"
+	}
+	if !s.isVaultParticipant(vault, msg.SenderPubKey) {
+		s.identity.mu.Unlock()
+		return "ERR:unauthorized_sender"
+	}
+	if vault.PeerRoundInfos == nil {
+		vault.PeerRoundInfos = make(map[string]string)
+	}
+	vault.PeerRoundInfos[fmt.Sprintf("r%d:%s", msg.Round, msg.SenderPubKey)] = msg.Info
+	if msg.VaultAddress != "" && vault.VaultAddress == "" {
+		vault.VaultAddress = msg.VaultAddress
+		vault.MultisigReady = true
+		vault.Status = "FUNDING"
+	}
+	s.identity.mu.Unlock()
+	_ = SaveIdentity(s.dataDir, s.identity, s.password)
+	return "OK"
+}
+
+func (s *SettlementEngine) handleVaultFundingNotify(sender PeerInfo, raw string) string {
+	var msg VaultFundingNotify
+	if err := json.Unmarshal([]byte(raw), &msg); err != nil {
+		return "ERR:bad_json"
+	}
+	if !s.nonces.CheckAndMark(msg.Nonce, msg.Timestamp) {
+		return "ERR:replay_or_expired"
+	}
+	if !verifySignature(msg.SenderPubKey, msg.CanonicalBytes(), msg.Signature) {
+		return "ERR:bad_sig"
+	}
+
+	s.identity.mu.Lock()
+	vault, ok := s.identity.Vaults[msg.VaultID]
+	if !ok {
+		s.identity.mu.Unlock()
+		return "ERR:unknown_vault"
+	}
+	if msg.SenderPubKey == vault.MakerPubKey {
+		vault.MakerFundingTxID = msg.TxID
+		vault.MakerFundingTxKey = msg.TxKey
+	} else if msg.SenderPubKey == vault.BettorPubKey {
+		vault.BettorFundingTxID = msg.TxID
+		vault.BettorFundingTxKey = msg.TxKey
+	} else {
+		s.identity.mu.Unlock()
+		return "ERR:unauthorized_sender"
+	}
+	s.identity.mu.Unlock()
+	_ = SaveIdentity(s.dataDir, s.identity, s.password)
+	return "OK"
+}
+
+func (s *SettlementEngine) StartWatchtower(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.runWatchtowerPass(ctx)
+		}
+	}
+}
+
+func (s *SettlementEngine) runWatchtowerPass(ctx context.Context) {
+	s.identity.mu.RLock()
+	vaults := make([]*MultisigVault, 0, len(s.identity.Vaults))
+	for _, v := range s.identity.Vaults {
+		vaults = append(vaults, v)
+	}
+	s.identity.mu.RUnlock()
+
+	now := time.Now().Unix()
+	for _, v := range vaults {
+		s.identity.mu.RLock()
+		status := v.Status
+		vaultAddr := v.VaultAddress
+		makerTx, makerKey, makerWager, makerFunded := v.MakerFundingTxID, v.MakerFundingTxKey, v.MakerWagerPiconero, v.MakerFunded
+		bettorTx, bettorKey, bettorWager, bettorFunded := v.BettorFundingTxID, v.BettorFundingTxKey, v.BettorWagerPiconero, v.BettorFunded
+		deadline := v.FundingDeadline
+		s.identity.mu.RUnlock()
+
+		if status == "FUNDING" && vaultAddr != "" {
+			if !makerFunded && makerTx != "" && makerKey != "" {
+				if ok, err := s.monero.VerifyPartyDeposit(ctx, v.WalletName, makerTx, makerKey, vaultAddr, makerWager); err == nil && ok {
+					s.identity.mu.Lock()
+					v.MakerFunded = true
+					makerFunded = true
+					s.identity.mu.Unlock()
+				}
+			}
+			if !bettorFunded && bettorTx != "" && bettorKey != "" {
+				if ok, err := s.monero.VerifyPartyDeposit(ctx, v.WalletName, bettorTx, bettorKey, vaultAddr, bettorWager); err == nil && ok {
+					s.identity.mu.Lock()
+					v.BettorFunded = true
+					bettorFunded = true
+					s.identity.mu.Unlock()
+				}
+			}
+			if makerFunded && bettorFunded {
+				s.identity.mu.Lock()
+				v.Status = "FUNDED"
+				s.identity.mu.Unlock()
+				_ = SaveIdentity(s.dataDir, s.identity, s.password)
+			} else if now > deadline && (makerFunded != bettorFunded) {
+				log.Printf("[Watchtower] Vault %s funding timeout reached; partial refund eligible.", v.VaultID)
+			}
+		}
+	}
+}
+
+// =============================================================================
+// 9. PREDICTION CLIENT, HTTP API & CLI
+// =============================================================================
+
+type PredictionClient struct {
+	identity   *PersistedIdentity
+	network    NetworkTransport
+	dht        *KademliaDHT
+	monero     *MoneroClient
+	oracles    *OracleSystem
+	settlement *SettlementEngine
+	dataDir    string
+	password   string
+}
+
+func NewPredictionClient(id *PersistedIdentity, netw NetworkTransport, monero *MoneroClient, dataDir, password string) *PredictionClient {
+	dht := NewKademliaDHT(id.PubKeyHex, id.PrivKeyHex, netw)
+	oracles := NewOracleSystem(dht, id)
+	settlement := NewSettlementEngine(dht, monero, id, dataDir, password)
+	settlement.RegisterHandlers()
+
+	return &PredictionClient{
+		identity:   id,
+		network:    netw,
+		dht:        dht,
+		monero:     monero,
+		oracles:    oracles,
+		settlement: settlement,
+		dataDir:    dataDir,
+		password:   password,
+	}
+}
+
+func (c *PredictionClient) StartHTTPAPI(ctx context.Context, addr string) {
+	mux := http.NewServeMux()
+	writeJSON := func(w http.ResponseWriter, code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":   "ok",
+			"protocol": GenesisHash,
+			"i2p_addr": c.identity.I2PAddress,
+		})
+	})
+
+	mux.HandleFunc("/markets", func(w http.ResponseWriter, r *http.Request) {
+		c.identity.mu.RLock()
+		list := make([]*Market, 0, len(c.identity.ActiveMarkets))
+		for _, m := range c.identity.ActiveMarkets {
+			list = append(list, m)
+		}
+		c.identity.mu.RUnlock()
+		writeJSON(w, http.StatusOK, list)
+	})
+
+	mux.HandleFunc("/oracles", func(w http.ResponseWriter, r *http.Request) {
+		oracles := c.oracles.GetActiveOracles(r.Context())
+		if oracles == nil {
+			oracles = []OraclePoolInfo{}
+		}
+		writeJSON(w, http.StatusOK, oracles)
+	})
+
+	mux.HandleFunc("/vaults", func(w http.ResponseWriter, r *http.Request) {
+		c.identity.mu.RLock()
+		list := make([]*MultisigVault, 0, len(c.identity.Vaults))
+		for _, v := range c.identity.Vaults {
+			list = append(list, v)
+		}
+		c.identity.mu.RUnlock()
+		writeJSON(w, http.StatusOK, list)
+	})
+
+	srv := &http.Server{Addr: addr, Handler: mux}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Shutdown(context.Background())
+	}()
+	
