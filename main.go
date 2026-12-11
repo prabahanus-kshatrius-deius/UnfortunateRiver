@@ -1815,4 +1815,283 @@ func (s *SettlementEngine) handleRefundRequest(msg DHTMessage) (*DHTMessage, err
 	if err := s.monero.VerifyMultisigOutputs(vault.WalletName, pkg.TxDataHex, expected); err != nil {
 		return nil, err
 	}
-	hashes, err := s.monero.SignAndSubmitMultisig(vault.WalletName, p
+		hashes, err := s.monero.SignAndSubmitMultisig(vault.WalletName, pkg.TxDataHex)
+	if err != nil {
+		return nil, err
+	}
+	s.identity.mu.Lock()
+	vault.Status = "REFUNDED"
+	s.identity.mu.Unlock()
+	return &DHTMessage{Type: "REFUND_ACK", Sender: s.dht.localAddr, Payload: strings.Join(hashes, ",")}, nil
+}
+
+func (s *SettlementEngine) StartWatchtower(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			s.runWatchtowerPass(ctx)
+		}
+	}
+}
+
+func (s *SettlementEngine) runWatchtowerPass(ctx context.Context) {
+	s.identity.mu.RLock()
+	vaults := make([]*MultisigVault, 0, len(s.identity.Vaults))
+	for _, v := range s.identity.Vaults {
+		vaults = append(vaults, v)
+	}
+	s.identity.mu.RUnlock()
+
+	for _, v := range vaults {
+		if v.Status == "FUNDING" && time.Since(time.Unix(v.CreatedAt, 0)) >= FundingTimeoutHours*time.Hour {
+			if v.MakerFunded != v.BettorFunded {
+				log.Printf("[Watchtower] Vault %s funding timeout reached; partial refund eligible.", v.VaultID)
+			}
+		}
+	}
+}
+
+func (s *SettlementEngine) StopWatchtower() {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
+}
+
+// ============================================================================
+// PREDICTION CLIENT & OPTIONAL JSON-RPC API
+// ============================================================================
+
+type PredictionClient struct {
+	identity   *PersistedIdentity
+	helper     *CryptoHelper
+	dataDir    string
+	network    NetworkTransport
+	dht        *KademliaDHT
+	monero     *MoneroClient
+	oracle     *OracleSystem
+	settlement *SettlementEngine
+}
+
+func NewPredictionClient(id *PersistedIdentity, helper *CryptoHelper, dataDir string, net NetworkTransport, monero *MoneroClient) *PredictionClient {
+	localAddr := "offline.local"
+	if net != nil {
+		localAddr = net.LocalAddress()
+		id.mu.Lock()
+		id.I2PAddress = localAddr
+		id.mu.Unlock()
+	}
+	dht := NewKademliaDHT(localAddr, net)
+	id.mu.RLock()
+	peers := append([]string(nil), id.KnownPeers...)
+	id.mu.RUnlock()
+	for _, p := range peers {
+		dht.AddPeer(p)
+	}
+	oracle := NewOracleSystem(dht, id)
+	settlement := NewSettlementEngine(dht, monero, id, dataDir, helper)
+	return &PredictionClient{
+		identity:   id,
+		helper:     helper,
+		dataDir:    dataDir,
+		network:    net,
+		dht:        dht,
+		monero:     monero,
+		oracle:     oracle,
+		settlement: settlement,
+	}
+}
+
+func (c *PredictionClient) StartHTTPAPI(ctx context.Context, addr string) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "i2p": c.dht.localAddr})
+	})
+	mux.HandleFunc("/markets", func(w http.ResponseWriter, r *http.Request) {
+		raw := c.dht.GetValuesWithPrefix(r.Context(), "listing:")
+		var mkts []Market
+		for _, v := range raw {
+			var m Market
+			if json.Unmarshal([]byte(v), &m) == nil {
+				mkts = append(mkts, m)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(mkts)
+	})
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("HTTP API error: %v", err)
+		}
+	}()
+}
+
+func (c *PredictionClient) Run(ctx context.Context, apiAddr string) {
+	if c.network != nil {
+		go func() {
+			if err := c.network.StartListener(ctx, c.dht.HandleConnection); err != nil {
+				log.Printf("I2P listener exited: %v", err)
+			}
+		}()
+	} else {
+		log.Println("Running in OFFLINE mode (I2P SAM unavailable).")
+	}
+	go c.settlement.StartWatchtower(ctx)
+	if apiAddr != "" {
+		c.StartHTTPAPI(ctx, apiAddr)
+		log.Printf("Local JSON API listening on %s", apiAddr)
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		fmt.Println("\n=== InternetZero Prediction Market ===")
+		fmt.Printf("Min Bet: %s | Referee Deposit: %s\n",
+			formatPiconeroToXMR(MinBetSizePiconero), formatPiconeroToXMR(MinOracleStakePiconero))
+		fmt.Println("1. Post Market (Binary / Categorical / Scalar)")
+		fmt.Println("2. Browse & Search Markets")
+		fmt.Println("3. Announce as Referee / Oracle (0.50 XMR deposit)")
+		fmt.Println("4. View Active Referees")
+		fmt.Println("5. Vote / Resolve Market")
+		fmt.Println("6. Submit Dispute Proof")
+		fmt.Println("7. Export Settlement Receipt")
+		fmt.Println("8. Export Encrypted Recovery Bundle")
+		fmt.Println("9. Show Identity & Add Peer")
+		fmt.Println("0. Exit")
+		fmt.Print("Select: ")
+		if !scanner.Scan() {
+			return
+		}
+		switch strings.TrimSpace(scanner.Text()) {
+		case "1":
+			c.cliPostMarket(ctx, scanner)
+		case "2":
+			c.cliBrowseMarkets(ctx, scanner)
+		case "3":
+			c.cliAnnounceOracle(ctx, scanner)
+		case "4":
+			for _, o := range c.oracle.GetActiveOracles(ctx) {
+				fmt.Printf("- %s | %s | Stake: %s\n", o.PubKey[:12], o.I2PAddress, formatPiconeroToXMR(o.StakeAmount))
+			}
+		case "5":
+			c.cliVoteMarket(ctx, scanner)
+		case "6":
+			c.cliDisputeMarket(ctx, scanner)
+		case "7":
+			c.cliExportReceipt(ctx, scanner)
+		case "8":
+			fmt.Print("Export file path: ")
+			scanner.Scan()
+			p := strings.TrimSpace(scanner.Text())
+			fmt.Print("Bundle password: ")
+			scanner.Scan()
+			pw := strings.TrimSpace(scanner.Text())
+			if err := ExportRecoveryBundle(c.dataDir, p, pw, c.identity); err != nil {
+				fmt.Printf("Export failed: %v\n", err)
+			} else {
+				fmt.Println("Recovery bundle exported.")
+			}
+		case "9":
+			c.identity.mu.RLock()
+			fmt.Printf("PubKey: %s\nI2P: %s\nPayout XMR: %s\n", c.identity.PubKeyHex, c.identity.I2PAddress, c.identity.MoneroPayoutAddr)
+			c.identity.mu.RUnlock()
+			fmt.Print("Add peer (.b32.i2p or blank): ")
+			scanner.Scan()
+			peer := strings.TrimSpace(scanner.Text())
+			if isValidI2PAddress(peer) {
+				c.dht.AddPeer(peer)
+				c.identity.mu.Lock()
+				c.identity.KnownPeers = append(c.identity.KnownPeers, peer)
+				c.identity.mu.Unlock()
+				_ = SaveIdentity(c.dataDir, c.identity, c.helper)
+			}
+		case "0":
+			return
+		}
+	}
+}
+
+func (c *PredictionClient) cliPostMarket(ctx context.Context, scanner *bufio.Scanner) {
+	fmt.Print("Question: ")
+	scanner.Scan()
+	q := strings.TrimSpace(scanner.Text())
+	fmt.Print("Category: ")
+	scanner.Scan()
+	cat := strings.TrimSpace(scanner.Text())
+	fmt.Print("Type (binary/categorical/scalar): ")
+	scanner.Scan()
+	mType := strings.ToLower(strings.TrimSpace(scanner.Text()))
+	if mType == "" {
+		mType = "binary"
+	}
+	outcomes := []string{"YES", "NO"}
+	if mType == "categorical" {
+		fmt.Print("Comma-separated outcomes: ")
+		scanner.Scan()
+		for _, o := range strings.Split(scanner.Text(), ",") {
+			if t := strings.TrimSpace(o); t != "" {
+				outcomes = append(outcomes, t)
+			}
+		}
+	}
+	fmt.Printf("Liquidity in XMR (min %s): ", formatPiconeroToXMR(MinBetSizePiconero))
+	scanner.Scan()
+	liq, err := parseXMRToPiconero(scanner.Text())
+	if err != nil || liq < MinBetSizePiconero {
+		fmt.Printf("Invalid liquidity: %v\n", err)
+		return
+	}
+	nonce, _ := randomNonce()
+	c.identity.mu.RLock()
+	pub := c.identity.PubKeyHex
+	priv := c.identity.PrivKeyHex
+	i2p := c.identity.I2PAddress
+	xmr := c.identity.MoneroPayoutAddr
+	c.identity.mu.RUnlock()
+
+	oracles := c.oracle.SelectOracles(ctx, nonce, DefaultOracleCount)
+	var oPubs, oI2Ps []string
+	for _, o := range oracles {
+		oPubs = append(oPubs, o.PubKey)
+		oI2Ps = append(oI2Ps, o.I2PAddress)
+	}
+	m := Market{
+		MarketID:               sha256Hash([]byte(q + pub + nonce)),
+		Question:               q,
+		Category:               cat,
+		MarketType:             mType,
+		Outcomes:               outcomes,
+		MakerPubKey:            pub,
+		MakerI2P:               i2p,
+		MakerMoneroAddr:        xmr,
+		TotalLiquidityPiconero: liq,
+		MinBetPiconero:         MinBetSizePiconero,
+		OddsNumerator:          1,
+		OddsDenominator:        1,
+		SelectedOracles:        oPubs,
+		OracleI2PAddrs:         oI2Ps,
+		CreatedAt:              time.Now().Unix(),
+		Status:                 "OPEN",
+	}
+	m.Signature, _ = signData(priv, m.CanonicalBytes())
+	b, _ := json.Marshal(m)
+	if err := c.dht.StoreSigned(ctx, "listing:"+m.MarketID, string(b), pub, priv); err != nil {
+		fmt.Printf("Failed to publish market: %v\n", err)
+		return
+	}
+	fmt.Printf("Market published: %s\n", m.MarketID)
+}
+
