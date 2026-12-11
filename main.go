@@ -2094,4 +2094,263 @@ func (c *PredictionClient) cliPostMarket(ctx context.Context, scanner *bufio.Sca
 	}
 	fmt.Printf("Market published: %s\n", m.MarketID)
 }
+func (c *PredictionClient) cliBrowseMarkets(ctx context.Context, scanner *bufio.Scanner) {
+	fmt.Print("Filter by category or keyword (blank for all): ")
+	scanner.Scan()
+	q := strings.ToLower(strings.TrimSpace(scanner.Text()))
+	raw := c.dht.GetValuesWithPrefix(ctx, "listing:")
+	for _, v := range raw {
+		var m Market
+		if json.Unmarshal([]byte(v), &m) != nil {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(m.Question+" "+m.Category), q) {
+			continue
+		}
+		fmt.Printf("[%s] %s | %s | %s | Liquidity: %s\n",
+			m.Status, m.MarketID[:12], m.Category, m.Question, formatPiconeroToXMR(m.TotalLiquidityPiconero))
+	}
+}
+
+func (c *PredictionClient) cliAnnounceOracle(ctx context.Context, scanner *bufio.Scanner) {
+	fmt.Printf("Security deposit in XMR (min %s): ", formatPiconeroToXMR(MinOracleStakePiconero))
+	scanner.Scan()
+	amt, err := parseXMRToPiconero(scanner.Text())
+	if err != nil {
+		fmt.Printf("Invalid amount: %v\n", err)
+		return
+	}
+	fmt.Print("Stake TxID: ")
+	scanner.Scan()
+	txid := strings.TrimSpace(scanner.Text())
+	fmt.Print("Stake Proof (reserve/tx proof): ")
+	scanner.Scan()
+	proof := strings.TrimSpace(scanner.Text())
+	if err := c.oracle.AnnounceAsOracle(ctx, amt, txid, proof); err != nil {
+		fmt.Printf("Announcement failed: %v\n", err)
+		return
+	}
+	fmt.Println("Announced as referee/oracle.")
+}
+
+func (c *PredictionClient) cliVoteMarket(ctx context.Context, scanner *bufio.Scanner) {
+	fmt.Print("Market ID: ")
+	scanner.Scan()
+	mktID := strings.TrimSpace(scanner.Text())
+	fmt.Print("Winning Outcome: ")
+	scanner.Scan()
+	outcome := strings.TrimSpace(scanner.Text())
+	height, err := c.monero.GetBlockHeight()
+	if err != nil {
+		fmt.Printf("Failed to fetch block height: %v\n", err)
+		return
+	}
+	c.identity.mu.RLock()
+	pub := c.identity.PubKeyHex
+	priv := c.identity.PrivKeyHex
+	c.identity.mu.RUnlock()
+	vote := OracleVote{
+		MarketID:    mktID,
+		OraclePub:   pub,
+		Outcome:     outcome,
+		BlockHeight: height,
+		Timestamp:   time.Now().Unix(),
+	}
+	vote.Signature, _ = signData(priv, vote.CanonicalBytes())
+	b, _ := json.Marshal(vote)
+	if err := c.dht.StoreSigned(ctx, fmt.Sprintf("vote:%s:%s", mktID, pub), string(b), pub, priv); err != nil {
+		fmt.Printf("Vote failed: %v\n", err)
+		return
+	}
+	fmt.Println("Vote recorded in DHT.")
+}
+
+func (c *PredictionClient) cliDisputeMarket(ctx context.Context, scanner *bufio.Scanner) {
+	fmt.Print("Market ID: ")
+	scanner.Scan()
+	mktID := strings.TrimSpace(scanner.Text())
+	fmt.Print("Reason / Evidence URI: ")
+	scanner.Scan()
+	reason := strings.TrimSpace(scanner.Text())
+	height, err := c.monero.GetBlockHeight()
+	if err != nil {
+		fmt.Printf("Block height error: %v\n", err)
+		return
+	}
+	c.identity.mu.RLock()
+	pub := c.identity.PubKeyHex
+	priv := c.identity.PrivKeyHex
+	c.identity.mu.RUnlock()
+	dp := DisputeProof{
+		MarketID:     mktID,
+		Challenger:   pub,
+		Reason:       reason,
+		EvidenceHash: sha256Hash([]byte(reason)),
+		BlockHeight:  height,
+		Timestamp:    time.Now().Unix(),
+	}
+	dp.Signature, _ = signData(priv, dp.CanonicalBytes())
+	b, _ := json.Marshal(dp)
+	_ = c.dht.StoreSigned(ctx, fmt.Sprintf("dispute:%s:%s", mktID, pub), string(b), pub, priv)
+	fmt.Println("Dispute submitted.")
+}
+
+func (c *PredictionClient) cliExportReceipt(ctx context.Context, scanner *bufio.Scanner) {
+	fmt.Print("Vault ID: ")
+	scanner.Scan()
+	vid := strings.TrimSpace(scanner.Text())
+	c.identity.mu.RLock()
+	v, ok := c.identity.Vaults[vid]
+	c.identity.mu.RUnlock()
+	if !ok {
+		fmt.Println("Vault not found.")
+		return
+	}
+	rec := SettlementReceipt{
+		VaultID:       v.VaultID,
+		MarketID:      v.MarketID,
+		MakerTxID:     v.MakerTxID,
+		BettorTxID:    v.BettorTxID,
+		PayoutTxID:    v.PayoutTxID,
+		OracleAddress: v.OracleMoneroAddr,
+		GeneratedAt:   time.Now().Unix(),
+	}
+	outPath := filepath.Join(c.dataDir, fmt.Sprintf("receipt_%s.json", vid))
+	b, _ := json.MarshalIndent(rec, "", "  ")
+	if err := os.WriteFile(outPath, b, 0600); err != nil {
+		fmt.Printf("Write failed: %v\n", err)
+		return
+	}
+	fmt.Printf("Receipt saved to %s\n", outPath)
+}
+
+// ============================================================================
+// SELF-TEST SUITE & MAIN
+// ============================================================================
+
+func runSelfTests() error {
+	minBet, err := parseXMRToPiconero("0.000000000001")
+	if err != nil || minBet != MinBetSizePiconero || minBet != 1 {
+		return fmt.Errorf("min bet parsing failed: got %d, err=%v", minBet, err)
+	}
+	stake, err := parseXMRToPiconero("0.50")
+	if err != nil || stake != MinOracleStakePiconero || stake != 500_000_000_000 {
+		return fmt.Errorf("oracle stake parsing failed: got %d, err=%v", stake, err)
+	}
+	wAmt, oAmt, err := ComputePayoutSplit(1_000_000_000_000)
+	if err != nil || wAmt+oAmt+EstimatedTxFeePiconero != 1_000_000_000_000 {
+		return fmt.Errorf("payout split invariant failed: w=%d o=%d err=%v", wAmt, oAmt, err)
+	}
+	nt := NewNonceTracker()
+	now := time.Now().Unix()
+	if !nt.CheckAndMark("n1", now) || nt.CheckAndMark("n1", now) {
+		return errors.New("nonce replay protection failed")
+	}
+	return nil
+}
+
+func main() {
+	selfTest := flag.Bool("self-test", false, "Run built-in protocol self-tests and exit")
+	apiAddr := flag.String("api-addr", "", "Optional local HTTP JSON API listen address (e.g. 127.0.0.1:8080)")
+	flag.Parse()
+
+	if *selfTest {
+		if err := runSelfTests(); err != nil {
+			log.Fatalf("Self-test failed: %v", err)
+		}
+		fmt.Println("All self-tests passed.")
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	scanner := bufio.NewScanner(os.Stdin)
+	fmt.Print("Data directory [./pm_data]: ")
+	scanner.Scan()
+	dataDir := strings.TrimSpace(scanner.Text())
+	if dataDir == "" {
+		dataDir = "./pm_data"
+	}
+
+	fmt.Print("Identity password: ")
+	scanner.Scan()
+	password := strings.TrimSpace(scanner.Text())
+	if password == "" {
+		log.Fatal("Password cannot be empty")
+	}
+
+	identity, helper, err := LoadIdentity(dataDir, password)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Fatalf("Refusing to overwrite existing identity: %v", err)
+		}
+		fmt.Print("No identity found. Enter Monero payout address: ")
+		scanner.Scan()
+		payoutAddr := strings.TrimSpace(scanner.Text())
+		identity, err = CreateNewIdentity(payoutAddr)
+		if err != nil {
+			log.Fatalf("Failed to create identity: %v", err)
+		}
+		helper, err = NewCryptoHelper(password, nil)
+		if err != nil {
+			log.Fatalf("CryptoHelper init failed: %v", err)
+		}
+		if err := SaveIdentity(dataDir, identity, helper); err != nil {
+			log.Fatalf("Failed to save new identity: %v", err)
+		}
+	}
+
+	samAddr := os.Getenv("I2P_SAM_ADDR")
+	if samAddr == "" {
+		samAddr = DefaultSAMAddr
+	}
+	var netTransport NetworkTransport
+	i2pNet, err := NewI2PNetwork(samAddr, identity.I2PKeysBase64)
+	if err != nil {
+		log.Printf("Warning: I2P initialization failed (%v). Continuing in offline mode.", err)
+	} else {
+		identity.mu.Lock()
+		identity.I2PKeysBase64 = i2pNet.ExportKeysBase64()
+		identity.mu.Unlock()
+		_ = SaveIdentity(dataDir, identity, helper)
+		netTransport = i2pNet
+	}
+
+	if bootstrap := os.Getenv("I2P_BOOTSTRAP_PEERS"); bootstrap != "" {
+		identity.mu.Lock()
+		for _, p := range strings.Split(bootstrap, ",") {
+			p = strings.TrimSpace(p)
+			if isValidI2PAddress(p) {
+				identity.KnownPeers = append(identity.KnownPeers, p)
+			}
+		}
+		identity.mu.Unlock()
+	}
+
+	walletRPC := os.Getenv("XMR_WALLET_RPC")
+	if walletRPC == "" {
+		walletRPC = DefaultWalletRPCAddr
+	}
+	daemonRPC := os.Getenv("XMR_DAEMON_RPC")
+	if daemonRPC == "" {
+		daemonRPC = DefaultDaemonRPCAddr
+	}
+	monero, err := NewMoneroClient(walletRPC, daemonRPC, os.Getenv("XMR_RPC_USER"), os.Getenv("XMR_RPC_PASS"), os.Getenv("XMR_WALLET_PASS"))
+	if err != nil {
+		log.Fatalf("Monero client init failed: %v", err)
+	}
+
+	client := NewPredictionClient(identity, helper, dataDir, netTransport, monero)
+	client.Run(ctx, *apiAddr)
+
+	client.settlement.StopWatchtower()
+	client.dht.Stop()
+	if netTransport != nil {
+		_ = netTransport.Close()
+	}
+	if err := SaveIdentity(dataDir, identity, helper); err != nil {
+		log.Printf("Warning: failed to save identity on shutdown: %v", err)
+	}
+}
 
