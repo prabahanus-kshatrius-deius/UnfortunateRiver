@@ -1,6 +1,6 @@
-# UnfortunateRiver
+# InternetZero
 
-**UnfortunateRiver** is a private, peer-to-peer prediction market written in Go. It lets people bet on real-world outcomes without a central company, website, or middleman holding everyone's money. Instead, all messages travel privately over the **I2P** anonymity network, and every bet's money is locked in its own isolated **Monero (XMR)** 2-of-3 multisig vault.
+**InternetZero** is a private, peer-to-peer prediction market written in Go. It lets people bet on real-world outcomes without a central company, website, or middleman holding everyone's money. Instead, all messages travel privately over the **I2P** anonymity network, and every bet's money is locked in its own isolated **Monero (XMR)** 2-of-3 multisig vault.
 
 ## How It Works 
 
@@ -31,7 +31,7 @@ Imagine two people want to bet on an outcome—say, *"Will it rain in Tokyo tomo
 
 ## What Happens When You Run It
 
-- **Encrypted Local Identity (`identity.enc`):** On first launch, you pick a data folder (default `./pm_data`) and a password. UnfortunateRiver derives a key with `scrypt` and encrypts your Ed25519 signing keys, persistent `.b32.i2p` address, Monero payout address, known peers, and vault records using `AES-256-GCM`. Writes are atomic, and entering a wrong password will safely abort rather than overwriting your existing keys.
+- **Encrypted Local Identity (`identity.enc`):** On first launch, you pick a data folder (default `./pm_data`) and a password. InternetZero derives a key with `scrypt` and encrypts your Ed25519 signing keys, persistent `.b32.i2p` address, Monero payout address, known peers, and vault records using `AES-256-GCM`. Writes are atomic, and entering a wrong password will safely abort rather than overwriting your existing keys.
 - **Offline Fallback:** If your local I2P router isn't running yet, the app starts in offline mode instead of crashing so you can still inspect state or run checks.
 - **Interactive Menu + Optional Local API:** Use the terminal menu to post or search markets, register as a referee, vote, submit disputes, export verifiable JSON settlement receipts, or export an encrypted recovery bundle. You can also pass `--api-addr 127.0.0.1:8080` to expose a local read-only JSON API (`/health`, `/markets`).
 
