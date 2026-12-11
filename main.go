@@ -3107,4 +3107,190 @@ func (c *PredictionClient) cliVoteMarket(ctx context.Context, reader *bufio.Read
 			Votes:           matching,
 		}
 		pRaw, _ := json.Marshal(proof)
+
+				if err := c.dht.StoreSigned(ctx, "resolution:"+mID, string(pRaw)); err == nil {
+			fmt.Printf("Quorum reached (%d votes). Resolution published; dispute window ends at block %d.\n", len(matching), proof.DisputeDeadline)
+		}
+	}
+}
+
+func (c *PredictionClient) cliDisputeMarket(ctx context.Context, reader *bufio.Reader) {
+	fmt.Print("Market ID: ")
+	mID, _ := reader.ReadString('\n')
+	fmt.Print("Reason: ")
+	reason, _ := reader.ReadString('\n')
+	fmt.Print("Evidence: ")
+	ev, _ := reader.ReadString('\n')
+
+	height, _ := c.monero.GetBlockHeight(ctx)
+	d := DisputeProof{
+		MarketID:      strings.TrimSpace(mID),
+		ChallengerPub: c.identity.PubKeyHex,
+		Reason:        strings.TrimSpace(reason),
+		Evidence:      strings.TrimSpace(ev),
+		BlockHeight:   height,
+		Timestamp:     time.Now().Unix(),
+	}
+	sig, err := signData(c.identity.PrivKeyHex, d.CanonicalBytes())
+	if err != nil {
+		fmt.Printf("Sign dispute failed: %v\n", err)
+		return
+	}
+	d.Signature = sig
+	raw, _ := json.Marshal(d)
+	if err := c.dht.StoreSigned(ctx, fmt.Sprintf("dispute:%s:%s", d.MarketID, c.identity.PubKeyHex), string(raw)); err != nil {
+		fmt.Printf("Failed to submit dispute: %v\n", err)
+		return
+	}
+	fmt.Println("Dispute submitted.")
+}
+
+func (c *PredictionClient) cliExportReceipt(reader *bufio.Reader) {
+	fmt.Print("Vault ID: ")
+	vID, _ := reader.ReadString('\n')
+	vID = strings.TrimSpace(vID)
+
+	c.identity.mu.RLock()
+	v, ok := c.identity.Vaults[vID]
+	c.identity.mu.RUnlock()
+	if !ok {
+		fmt.Println("Vault not found.")
+		return
+	}
+	receipt := SettlementReceipt{
+		VaultID:    v.VaultID,
+		MarketID:   v.MarketID,
+		PayoutTxID: v.PayoutTxID,
+		Status:     v.Status,
+		SettledAt:  time.Now().Unix(),
+	}
+	out, _ := json.MarshalIndent(receipt, "", "  ")
+	path := filepath.Join(c.dataDir, fmt.Sprintf("receipt_%s.json", shortID(v.VaultID, 12)))
+	if err := os.WriteFile(path, out, 0600); err != nil {
+		fmt.Printf("Export failed: %v\n", err)
+		return
+	}
+	fmt.Printf("Receipt exported to %s\n", path)
+}
+
+func (c *PredictionClient) cliRecoveryBundle(reader *bufio.Reader) {
+	fmt.Print("1=Export, 2=Import: ")
+	op, _ := reader.ReadString('\n')
+	op = strings.TrimSpace(op)
+	fmt.Print("Bundle file path: ")
+	p, _ := reader.ReadString('\n')
+	p = strings.TrimSpace(p)
+	fmt.Print("Bundle password: ")
+	pw, _ := reader.ReadString('\n')
+	pw = strings.TrimSpace(pw)
+
+	if op == "1" {
+		if err := ExportRecoveryBundle(p, pw, c.identity); err != nil {
+			fmt.Printf("Export failed: %v\n", err)
+			return
+		}
+		fmt.Println("Recovery bundle exported.")
+	} else if op == "2" {
+		restored, err := ImportRecoveryBundle(p, pw)
+		if err != nil {
+			fmt.Printf("Import failed: %v\n", err)
+			return
+		}
+		c.identity = restored
+		_ = SaveIdentity(c.dataDir, c.identity, c.password)
+		fmt.Println("Recovery bundle imported and saved.")
+	}
+}
+
+// =============================================================================
+// 10. ENTRYPOINT
+// =============================================================================
+
+func main() {
+	apiAddr := flag.String("api-addr", "", "Optional local HTTP JSON API listen address (e.g. 127.0.0.1:8080)")
+	flag.Parse()
+
+	reader := bufio.NewReader(os.Stdin)
+	fmt.Print("Data directory [./pm_data]: ")
+	dataDir, _ := reader.ReadString('\n')
+	dataDir = strings.TrimSpace(dataDir)
+	if dataDir == "" {
+		dataDir = "./pm_data"
+	}
+
+	fmt.Print("Identity password: ")
+	password, _ := reader.ReadString('\n')
+	password = strings.TrimSpace(password)
+
+	var id *PersistedIdentity
+	var err error
+	idPath := filepath.Join(dataDir, "identity.enc")
+	if _, statErr := os.Stat(idPath); statErr == nil {
+		id, err = LoadIdentity(dataDir, password)
+		if err != nil {
+			log.Fatalf("Failed to load identity: %v", err)
+		}
+	} else {
+		fmt.Print("Monero payout address: ")
+		payoutAddr, _ := reader.ReadString('\n')
+		id, err = CreateNewIdentity(payoutAddr)
+		if err != nil {
+			log.Fatalf("Failed to create identity: %v", err)
+		}
+	}
+
+	if envPeers := os.Getenv("I2P_BOOTSTRAP_PEERS"); envPeers != "" {
+		for _, p := range strings.Split(envPeers, ",") {
+			if isValidI2PAddress(p) {
+				id.KnownPeers = append(id.KnownPeers, strings.TrimSpace(p))
+			}
+		}
+		id.KnownPeers = deduplicateStrings(id.KnownPeers)
+	}
+
+	samAddr := os.Getenv("I2P_SAM_ADDR")
+	if samAddr == "" {
+		samAddr = DefaultSAMAddr
+	}
+	var netw NetworkTransport
+	i2pNet, err := NewI2PNetwork(samAddr, id.I2PKeysBase64)
+	if err != nil {
+		log.Printf("I2P unavailable (%v); running in offline mode.", err)
+	} else {
+		netw = i2pNet
+		id.I2PAddress = i2pNet.MyAddress()
+		if k, kErr := i2pNet.ExportKeysBase64(); kErr == nil {
+			id.I2PKeysBase64 = k
+		}
+	}
+	_ = SaveIdentity(dataDir, id, password)
+
+	walletURL := os.Getenv("XMR_WALLET_RPC")
+	if walletURL == "" {
+		walletURL = DefaultWalletRPCAddr
+	}
+	daemonURL := os.Getenv("XMR_DAEMON_RPC")
+	if daemonURL == "" {
+		daemonURL = DefaultDaemonRPCAddr
+	}
+	monero := NewMoneroClient(
+		walletURL,
+		daemonURL,
+		os.Getenv("XMR_RPC_USER"),
+		os.Getenv("XMR_RPC_PASS"),
+		os.Getenv("XMR_WALLET_PASS"),
+	)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	client := NewPredictionClient(id, netw, monero, dataDir, password)
+	client.Run(ctx, *apiAddr)
+
+	if netw != nil {
+		_ = netw.Close()
+	}
+	_ = SaveIdentity(dataDir, id, password)
+}
+	
 		
